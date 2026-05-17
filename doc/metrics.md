@@ -16,4 +16,10 @@ To run it, first make sure you have [Docker Compose](https://docs.docker.com/com
 docker compose -f contrib/docker/docker-compose.yml up -d --build
 ```
 
-Grafana should now be available to you at http://localhost:3000. To log in, please check the credentials defined in the `contrib/docker/docker-compose.yml` file.
+Grafana should now be available to you at http://localhost:3000, with Prometheus already configured as a data source and the Floresta dashboard provisioned at:
+
+http://localhost:3000/d/floresta-node/floresta-node-metrics
+
+The default credentials are `admin` / `grafana`. To change them, set `GF_SECURITY_ADMIN_USER` and `GF_SECURITY_ADMIN_PASSWORD` in your `.env` file (see `contrib/docker/env.docker.sample` and [Running on Different Networks](docker.md#running-on-different-networks)).
+
+The same file has the options to enable anonymous, read-only access to the dashboard. Only enable them if port 3000 is not reachable from outside the host.
