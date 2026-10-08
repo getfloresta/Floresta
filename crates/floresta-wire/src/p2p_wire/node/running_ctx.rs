@@ -933,6 +933,7 @@ mod tests {
     use crate::address_man::AddressMan;
     use crate::address_man::AddressState;
     use crate::address_man::LocalAddress;
+    use crate::address_man::ReachableNetworks;
     use crate::node::ConnectionKind;
     use crate::node::InflightRequests;
     use crate::node::LocalPeerView;
@@ -953,7 +954,7 @@ mod tests {
         ServiceFlags::NETWORK | ServiceFlags::WITNESS | ServiceFlags::NETWORK_LIMITED
     }
 
-    fn test_node() -> TestNode {
+    fn test_node_with(mut config: UtreexoNodeConfig, address_man: AddressMan) -> TestNode {
         let datadir = format!("./tmp-db/{}.running_node", rand::random::<u32>());
         fs::create_dir_all(&datadir).expect("test datadir should be created");
 
@@ -970,11 +971,8 @@ mod tests {
             .accept_header(headers[0])
             .expect("test chain should accept first signet header");
 
-        let config = UtreexoNodeConfig {
-            network: Network::Signet,
-            datadir: datadir.into(),
-            ..Default::default()
-        };
+        config.network = Network::Signet;
+        config.datadir = datadir.into();
 
         UtreexoNode::<TestChain, RunningNode>::new(
             config,
@@ -982,9 +980,13 @@ mod tests {
             Arc::new(Mutex::new(Mempool::new(1000))),
             None,
             Arc::new(RwLock::new(false)),
-            AddressMan::new(None, &[]),
+            address_man,
         )
         .expect("test node should be created")
+    }
+
+    fn test_node() -> TestNode {
+        test_node_with(UtreexoNodeConfig::default(), AddressMan::new(None, &[]))
     }
 
     fn local_address(peer_id: u32) -> LocalAddress {
@@ -1155,5 +1157,32 @@ mod tests {
                 .expect("block-relay-only peer should be asked for the new block"),
             NodeRequest::GetBlock(vec![useful_header.block_hash()], WitnessMode::Full)
         );
+    }
+
+    #[test]
+    fn addnode_config_registers_added_peers_and_address_man() {
+        let config = UtreexoNodeConfig {
+            add_node: vec![
+                "".to_string(),
+                "8.8.8.8:38333".to_string(),
+                "8.8.8.8:38333".to_string(),
+            ],
+            allow_v1_fallback: false,
+            ..Default::default()
+        };
+        let address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        let mut node = test_node_with(config, address_man);
+
+        assert_eq!(node.added_peers.len(), 1);
+        assert_eq!(node.added_peers[0].address.to_string(), "8.8.8.8:38333");
+        assert!(node.added_peers[0].v1_fallback);
+
+        let (_, addr) = node
+            .address_man
+            .get_address_to_connect(ServiceFlags::NONE, false)
+            .expect("routable added peer should be pushed into AddressMan");
+        assert_eq!(addr.as_bitcoin_socket_addr().to_string(), "8.8.8.8:38333");
+
+        let _ = fs::remove_dir_all(&node.datadir);
     }
 }
