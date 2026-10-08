@@ -112,6 +112,14 @@ pub struct Cli {
     /// should be an ipv4/ipv6/hostname address in the format `<address>[:<port>]`.
     pub connect: Vec<String>,
 
+    #[arg(long, value_name = "address[:<port>]", conflicts_with = "connect")]
+    /// A node to connect to and attempt to keep the connection open. May be specified multiple times.
+    ///
+    /// Unlike `--connect`, this option connects to the specified peer upon startup and attempts to
+    /// keep the connection open in addition to regular peer discovery. Each value should be an
+    /// ipv4/ipv6/hostname address in the format `<address>[:<port>]`.
+    pub addnode: Vec<String>,
+
     #[arg(long, value_name = "address[:<port>]")]
     /// The address where our json-rpc server should listen to, in the format `<address>[:<port>]`
     pub rpc_address: Option<String>,
