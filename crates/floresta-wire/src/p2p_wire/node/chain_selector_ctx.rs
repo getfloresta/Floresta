@@ -557,8 +557,10 @@ where
                 return Ok(acc);
             }
             Ok(FindAccResult::KeepLooking(mut accs)) => {
-                accs.sort();
-                accs.dedup();
+                // Keep one peer per accumulator: peers that agree must not be compared against
+                // each other, or the search for the fork point runs past our tip
+                accs.sort_by(|a, b| a.1.cmp(&b.1));
+                accs.dedup_by(|a, b| a.1 == b.1);
                 candidate_accs = accs;
             }
             _ => {}
@@ -582,6 +584,8 @@ where
                     }
                     invalid_accs.insert(peer[1].1.clone());
                 }
+                // A peer that timed out didn't prove its accumulator wrong, so we don't mark
+                // it as invalid
                 PeerCheck::UnresponsivePeer(dead_peer) => {
                     self.disconnect_and_ban(dead_peer)?;
                 }
@@ -598,12 +602,33 @@ where
                 }
             }
         }
-        //filter out the invalid accs
-        candidate_accs.retain(|acc| !invalid_accs.contains(&acc.1));
-        //we should have only one candidate left
-        assert_eq!(candidate_accs.len(), 1);
 
-        Self::parse_acc(&candidate_accs.pop().unwrap().1)
+        // If we can't settle on a single accumulator, bail instead of picking one: this may mean
+        // we're close to being eclipsed
+        let Some(acc) = Self::remaining_acc(&candidate_accs, &invalid_accs) else {
+            warn!("Couldn't settle on a single accumulator for block {hash} at height {height}");
+            return Err(WireError::PeerTimeout);
+        };
+
+        Self::parse_acc(acc)
+    }
+
+    /// Returns the only accumulator left once the ones proven invalid are dropped.
+    ///
+    /// Several peers may report the same accumulator, so this counts distinct accumulators, not
+    /// peers. Returns `None` if none is left, or if more than one is, e.g. because a peer timed
+    /// out before we could check its accumulator.
+    fn remaining_acc<'a>(
+        candidate_accs: &'a [(PeerId, Vec<u8>)],
+        invalid_accs: &HashSet<Vec<u8>>,
+    ) -> Option<&'a [u8]> {
+        let mut remaining = candidate_accs
+            .iter()
+            .map(|(_, acc)| acc.as_slice())
+            .filter(|acc| !invalid_accs.contains(*acc));
+
+        let first = remaining.next()?;
+        remaining.all(|acc| acc == first).then_some(first)
     }
 
     /// If we get an empty `headers` message, our next action depends on which state are
@@ -1061,6 +1086,7 @@ mod tests {
 
     use floresta_chain::ChainState;
     use floresta_chain::FlatChainStore;
+    use floresta_chain::pruned_utreexo::BlockchainInterface;
     use rustreexo::node_hash::BitcoinNodeHash;
     use tokio::sync::oneshot;
 
@@ -1071,10 +1097,14 @@ mod tests {
     use crate::node_handle::UserRequest;
     use crate::p2p_wire::tests::utils::BlockDefect;
     use crate::p2p_wire::tests::utils::PEER_TEST;
+    use crate::p2p_wire::tests::utils::PeerData;
+    use crate::p2p_wire::tests::utils::SetupNodeArgs;
     use crate::p2p_wire::tests::utils::mutate_block;
+    use crate::p2p_wire::tests::utils::setup_node;
     use crate::p2p_wire::tests::utils::setup_unit_node;
     use crate::p2p_wire::tests::utils::signet_blocks;
     use crate::p2p_wire::tests::utils::signet_headers;
+    use crate::p2p_wire::tests::utils::signet_roots;
     use crate::p2p_wire::tests::utils::synthetic_block;
 
     type TestNode = UtreexoNode<Arc<ChainState<FlatChainStore>>, ChainSelector>;
@@ -1177,6 +1207,87 @@ mod tests {
                 ],
             },
         );
+    }
+
+    #[test]
+    fn test_remaining_acc() {
+        let acc_a = serialize_acc(1, 1);
+        let acc_b = serialize_acc(2, 1);
+        let no_invalid = HashSet::new();
+        let b_invalid = HashSet::from([acc_b.clone()]);
+
+        // Peers reporting the same accumulator count as one candidate
+        let agreeing = [(0, acc_a.clone()), (1, acc_a.clone())];
+        assert_eq!(
+            TestNode::remaining_acc(&agreeing, &no_invalid),
+            Some(acc_a.as_slice())
+        );
+
+        // Peer 1 was caught lying, peers 0 and 2 agree. This used to panic, since two
+        // candidates were left
+        let one_liar = [(0, acc_a.clone()), (1, acc_b.clone()), (2, acc_a.clone())];
+        assert_eq!(
+            TestNode::remaining_acc(&one_liar, &b_invalid),
+            Some(acc_a.as_slice())
+        );
+
+        // A peer timed out before we could check its accumulator, so we can't pick either one
+        let unchecked = [(0, acc_a.clone()), (1, acc_b.clone())];
+        assert_eq!(TestNode::remaining_acc(&unchecked, &no_invalid), None);
+
+        // Every accumulator was proven invalid, or nobody answered
+        assert_eq!(
+            TestNode::remaining_acc(&[(1, acc_b.clone())], &b_invalid),
+            None
+        );
+        assert_eq!(TestNode::remaining_acc(&[], &no_invalid), None);
+    }
+
+    #[tokio::test]
+    async fn test_find_accumulator_two_honest_peers_one_liar() {
+        let datadir = format!("./tmp-db/{}.chain_selector", rand::random::<u32>());
+        let headers = signet_headers();
+        let blocks = signet_blocks();
+        let true_accs = signet_roots();
+
+        // The liar reports a wrong, but well-formed, accumulator from height 30 up to the tip
+        let mut false_accs = true_accs.clone();
+        for (height, header) in headers.iter().enumerate().take(121).skip(30) {
+            let leaves = height as u64;
+            let false_acc = serialize_acc(leaves, leaves.count_ones() as usize);
+            false_accs.insert(header.block_hash(), false_acc);
+        }
+
+        // Peers 0 and 1 are honest and report the same accumulator, peer 2 lies
+        let peers = vec![
+            PeerData::new(headers.clone(), blocks.clone(), true_accs.clone()),
+            PeerData::new(headers.clone(), blocks.clone(), true_accs.clone()),
+            PeerData::new(headers.clone(), blocks, false_accs),
+        ];
+        let args = SetupNodeArgs::new(peers, true, Network::Signet, datadir, 120);
+        let mut node = setup_node::<ChainSelector>(args);
+
+        // Handle each peer's `Ready` message, so they're added to `peer_ids`
+        for _ in 0..3 {
+            let notification = node.node_rx.recv().await.unwrap();
+            node.handle_notification(notification).await.unwrap();
+        }
+        assert_eq!(node.peer_ids.len(), 3);
+
+        // The simulated peers don't answer `getaddr`. Drop that request, or the search below
+        // waits for it to time out
+        node.inflight.remove(&InflightRequests::GetAddresses);
+
+        let (height, hash) = node.chain.get_best_block().unwrap();
+        assert_eq!(height, 120);
+
+        let acc = node.find_accumulator_for_block(height, hash).await.unwrap();
+        assert_eq!(acc, parse_acc(&true_accs[&hash]).unwrap());
+
+        // Only the liar gets banned
+        assert_eq!(node.peers[&0].state, PeerStatus::Ready);
+        assert_eq!(node.peers[&1].state, PeerStatus::Ready);
+        assert_eq!(node.peers[&2].state, PeerStatus::Banned);
     }
 
     #[tokio::test]
