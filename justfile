@@ -72,9 +72,9 @@ test-functional-prepare arg="":
 test-functional-run arg="":
     bash tests/run.sh {{ arg }}
 
-# Execute tests/run.sh -n 1 --run-expensive ./tests/expensive
+# Execute tests/run.sh -n 1 --run-expensive -m expensive
 test-expensive-functional-run:
-    bash tests/run.sh -n 1 --run-expensive ./tests/expensive
+    bash tests/run.sh -n 1 --run-expensive -m expensive
 
 # Format and lint functional tests
 test-functional-uv-fmt:
