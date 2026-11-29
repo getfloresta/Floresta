@@ -76,10 +76,14 @@ pub fn resolve_cookie_path(datadir: &Path, cookie_file: Option<&Path>) -> PathBu
 
 /// Read a florestad RPC cookie file at `path` and split it into `(user, pass)`
 /// on the first `:`. Returns `io::Error` on read failure or malformed content.
+///
+/// Only the first line is used (Bitcoin Core parity). A trailing `\n` or
+/// `\r\n` from `echo`, an editor, or a template must not become part of the
+/// password — that previously caused silent 401s from floresta-cli.
 pub fn read_cookie_file(path: &Path) -> io::Result<(String, String)> {
     let contents = std::fs::read_to_string(path)?;
-    contents
-        .split_once(':')
+    let line = contents.lines().next().unwrap_or("");
+    line.split_once(':')
         .map(|(u, p)| (u.to_string(), p.to_string()))
         .ok_or_else(|| {
             io::Error::new(
@@ -146,6 +150,64 @@ mod path_tests {
             resolve_cookie_path(Path::new("/data"), Some(Path::new("/elsewhere/x.cookie"))),
             PathBuf::from("/elsewhere/x.cookie")
         );
+    }
+}
+
+#[cfg(test)]
+mod cookie_file_tests {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
+
+    use super::read_cookie_file;
+
+    fn tmp_cookie_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!("floresta_rpc_cookie_{name}_{nanos}"))
+    }
+
+    #[test]
+    fn read_cookie_file_accepts_trailing_lf() {
+        let path = tmp_cookie_path("lf");
+        fs::write(&path, "__cookie__:deadbeef\n").expect("write cookie");
+        let (user, pass) = read_cookie_file(&path).expect("lf cookie should authenticate");
+        assert_eq!(user, "__cookie__");
+        assert_eq!(pass, "deadbeef");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_cookie_file_accepts_trailing_crlf() {
+        let path = tmp_cookie_path("crlf");
+        fs::write(&path, "__cookie__:deadbeef\r\n").expect("write cookie");
+        let (user, pass) = read_cookie_file(&path).expect("crlf cookie should authenticate");
+        assert_eq!(user, "__cookie__");
+        assert_eq!(pass, "deadbeef");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_cookie_file_accepts_no_trailing_newline() {
+        let path = tmp_cookie_path("none");
+        fs::write(&path, "__cookie__:deadbeef").expect("write cookie");
+        let (user, pass) = read_cookie_file(&path).expect("bare cookie should authenticate");
+        assert_eq!(user, "__cookie__");
+        assert_eq!(pass, "deadbeef");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_cookie_file_rejects_missing_colon() {
+        let path = tmp_cookie_path("nocolon");
+        fs::write(&path, "__cookie__deadbeef\n").expect("write cookie");
+        let err = read_cookie_file(&path).expect_err("missing colon is malformed");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        let _ = fs::remove_file(&path);
     }
 }
 
