@@ -88,11 +88,11 @@ const VERSION_MAGIC_UPUB_MULTISIG: [u8; 4] = [0x02, 0x42, 0x89, 0xef];
 /// multi-signature P2WSH in P2SH
 const VERSION_MAGIC_UPRV_MULTISIG: [u8; 4] = [0x02, 0x42, 0x85, 0xb5];
 
-/// Magical version bytes for Zpub: bitcoin testnet/regtest public key for
+/// Magical version bytes for Vpub: bitcoin testnet/regtest public key for
 /// multi-signature P2WSH
 const VERSION_MAGIC_VPUB_MULTISIG: [u8; 4] = [0x02, 0x57, 0x54, 0x83];
 
-/// Magical version bytes for Zprv: bitcoin testnet/regtest private key for
+/// Magical version bytes for Vprv: bitcoin testnet/regtest private key for
 /// multi-signature P2WSH
 const VERSION_MAGIC_VPRV_MULTISIG: [u8; 4] = [0x02, 0x57, 0x50, 0x48];
 
@@ -137,23 +137,49 @@ impl Display for Error {
 impl_error_from!(Error, base58::Error, Base58);
 impl_error_from!(Error, bip32::Error, Bip32);
 
-/// Extracts the 4-byte prefix from the SLIP132-encoded string and validates it.
-fn extract_slip132_prefix(s: &str) -> Result<[u8; 4], Error> {
-    let data = base58::decode_check(s)?;
-    let mut prefix = [0u8; 4];
-    prefix.copy_from_slice(&data[0..4]);
+/// A SLIP-132 public key prefix this wallet supports, already validated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slip132Prefix {
+    /// `xpub`: mainnet, P2PKH or P2SH
+    Xpub,
 
-    validate_slip132_prefix(prefix)?;
+    /// `ypub`: mainnet, P2WPKH nested in P2SH
+    Ypub,
 
-    Ok(prefix)
+    /// `zpub`: mainnet, native P2WPKH
+    Zpub,
+
+    /// `tpub`: testnet, signet, testnet4 and regtest, P2PKH or P2SH
+    Tpub,
+
+    /// `upub`: testnet, signet, testnet4 and regtest, P2WPKH in P2SH
+    Upub,
+
+    /// `vpub`: testnet, signet, testnet4 and regtest, native P2WPKH
+    Vpub,
 }
 
-/// Validates the SLIP132 prefix against known version magic values and returns appropriate errors
-/// for unsupported types.
-fn validate_slip132_prefix(prefix: [u8; 4]) -> Result<(), Error> {
+/// Extracts the 4-byte prefix from the SLIP132-encoded string and validates it.
+fn extract_slip132_prefix(s: &str) -> Result<Slip132Prefix, Error> {
+    let data = base58::decode_check(s)?;
+    let prefix: [u8; 4] = data
+        .first_chunk::<4>()
+        .copied()
+        .ok_or(bip32::Error::WrongExtendedKeyLength(data.len()))?;
+
+    validate_slip132_prefix(prefix)
+}
+
+/// Validates the SLIP132 prefix against known version magic values, mapping it to the matching
+/// [`Slip132Prefix`], and returns appropriate errors for unsupported types.
+fn validate_slip132_prefix(prefix: [u8; 4]) -> Result<Slip132Prefix, Error> {
     match prefix {
-        VERSION_MAGIC_XPUB | VERSION_MAGIC_YPUB | VERSION_MAGIC_ZPUB | VERSION_MAGIC_TPUB
-        | VERSION_MAGIC_UPUB | VERSION_MAGIC_VPUB => Ok(()),
+        VERSION_MAGIC_XPUB => Ok(Slip132Prefix::Xpub),
+        VERSION_MAGIC_YPUB => Ok(Slip132Prefix::Ypub),
+        VERSION_MAGIC_ZPUB => Ok(Slip132Prefix::Zpub),
+        VERSION_MAGIC_TPUB => Ok(Slip132Prefix::Tpub),
+        VERSION_MAGIC_UPUB => Ok(Slip132Prefix::Upub),
+        VERSION_MAGIC_VPUB => Ok(Slip132Prefix::Vpub),
 
         VERSION_MAGIC_XPRV | VERSION_MAGIC_YPRV | VERSION_MAGIC_ZPRV | VERSION_MAGIC_TPRV
         | VERSION_MAGIC_UPRV | VERSION_MAGIC_VPRV => Err(Error::XprivUnsupported),
@@ -183,13 +209,11 @@ impl FromSlip132 for Xpub {
     fn from_slip132_str(s: &str) -> Result<Self, Error> {
         let mut data = base58::decode_check(s)?;
 
-        let prefix: [u8; 4] = extract_slip132_prefix(s)?;
+        let prefix: Slip132Prefix = extract_slip132_prefix(s)?;
         let bip44_prefix = match prefix {
-            VERSION_MAGIC_XPUB | VERSION_MAGIC_YPUB | VERSION_MAGIC_ZPUB => VERSION_MAGIC_XPUB,
+            Slip132Prefix::Xpub | Slip132Prefix::Ypub | Slip132Prefix::Zpub => VERSION_MAGIC_XPUB,
 
-            VERSION_MAGIC_TPUB | VERSION_MAGIC_UPUB | VERSION_MAGIC_VPUB => VERSION_MAGIC_TPUB,
-
-            _ => return Err(Error::UnknownSlip32Prefix),
+            Slip132Prefix::Tpub | Slip132Prefix::Upub | Slip132Prefix::Vpub => VERSION_MAGIC_TPUB,
         };
         data[0..4].copy_from_slice(&bip44_prefix);
 
@@ -211,11 +235,9 @@ pub(super) fn generate_descriptor_from_xpub(s: &str, internal: bool) -> Result<S
     let prefix = extract_slip132_prefix(s)?;
 
     match prefix {
-        VERSION_MAGIC_XPUB | VERSION_MAGIC_TPUB => Ok(format!("pkh({xpub}/{index}/*)")),
-        VERSION_MAGIC_YPUB | VERSION_MAGIC_UPUB => Ok(format!("sh(wpkh({xpub}/{index}/*))")),
-        VERSION_MAGIC_ZPUB | VERSION_MAGIC_VPUB => Ok(format!("wpkh({xpub}/{index}/*)")),
-
-        _ => Err(Error::UnknownSlip32Prefix),
+        Slip132Prefix::Xpub | Slip132Prefix::Tpub => Ok(format!("pkh({xpub}/{index}/*)")),
+        Slip132Prefix::Ypub | Slip132Prefix::Upub => Ok(format!("sh(wpkh({xpub}/{index}/*))")),
+        Slip132Prefix::Zpub | Slip132Prefix::Vpub => Ok(format!("wpkh({xpub}/{index}/*)")),
     }
 }
 
@@ -223,11 +245,9 @@ pub(super) fn generate_descriptor_from_xpub(s: &str, internal: bool) -> Result<S
 pub(super) fn is_xpub_mainnet(s: &str) -> Result<bool, Error> {
     let prefix = extract_slip132_prefix(s)?;
     match prefix {
-        VERSION_MAGIC_XPUB | VERSION_MAGIC_YPUB | VERSION_MAGIC_ZPUB => Ok(true),
+        Slip132Prefix::Xpub | Slip132Prefix::Ypub | Slip132Prefix::Zpub => Ok(true),
 
-        VERSION_MAGIC_TPUB | VERSION_MAGIC_UPUB | VERSION_MAGIC_VPUB => Ok(false),
-
-        _ => Err(Error::UnknownSlip32Prefix),
+        Slip132Prefix::Tpub | Slip132Prefix::Upub | Slip132Prefix::Vpub => Ok(false),
     }
 }
 
@@ -269,19 +289,115 @@ mod test {
         base58::encode_check(&data)
     }
 
-    #[test]
-    fn test_check_unknown_slip32_prefix_error() {
-        let cases = [
+    /// Keys whose 4-byte prefix isn't one of the SLIP-132 ones we support
+    fn get_unknown_prefix_keys() -> [String; 6] {
+        [
             create_invalid_slip32_base58(XPUB),
             create_invalid_slip32_base58(YPUB),
             create_invalid_slip32_base58(ZPUB),
             create_invalid_slip32_base58(TPUB),
             create_invalid_slip32_base58(UPUB),
             create_invalid_slip32_base58(VPUB),
+        ]
+    }
+
+    #[test]
+    fn test_invalid_base58_checksum() {
+        let corrupted: String = format!("y{}", &XPUB[1..]);
+
+        let error = extract_slip132_prefix(&corrupted).unwrap_err();
+        assert!(matches!(error, Error::Base58(_)));
+
+        let error = generate_descriptor_from_xpub(&corrupted, false).unwrap_err();
+        assert!(matches!(error, Error::Base58(_)));
+    }
+
+    #[test]
+    fn test_from_slip132_str_bip32_error() {
+        let mut data = base58::decode_check(XPUB).unwrap();
+        data.truncate(40);
+        let truncated = base58::encode_check(&data);
+
+        let error = Xpub::from_slip132_str(&truncated).unwrap_err();
+        assert!(matches!(error, Error::Bip32(_)));
+
+        let error = generate_descriptor_from_xpub(&truncated, false).unwrap_err();
+        assert!(matches!(error, Error::Bip32(_)));
+    }
+
+    #[test]
+    fn test_unknown_slip32_prefix_error() {
+        for key in get_unknown_prefix_keys() {
+            let error = Xpub::from_slip132_str(&key).unwrap_err();
+            assert_eq!(error, Error::UnknownSlip32Prefix);
+
+            let error = generate_descriptor_from_xpub(&key, false).unwrap_err();
+            assert_eq!(error, Error::UnknownSlip32Prefix);
+
+            let error = is_xpub_mainnet(&key).unwrap_err();
+            assert_eq!(error, Error::UnknownSlip32Prefix);
+        }
+    }
+
+    #[test]
+    fn test_extract_slip132_prefix_short_payload_error() {
+        // valid base58check, but too short to hold a 4-byte version prefix
+        for payload in [&[][..], &[1u8, 2][..]] {
+            let short = base58::encode_check(payload);
+            let error = extract_slip132_prefix(&short).unwrap_err();
+
+            assert_eq!(
+                error,
+                Error::Bip32(bip32::Error::WrongExtendedKeyLength(payload.len()))
+            );
+        }
+    }
+
+    #[test]
+    fn test_slip132_error_display() {
+        let corrupted: String = format!("y{}", &XPUB[1..]);
+        let base58_error = extract_slip132_prefix(&corrupted).unwrap_err();
+        let bip32_error = extract_slip132_prefix(&base58::encode_check(&[1u8, 2])).unwrap_err();
+
+        let messages = [
+            base58_error.to_string(),
+            bip32_error.to_string(),
+            Error::UnknownSlip32Prefix.to_string(),
+            Error::XprivUnsupported.to_string(),
+            Error::XpubMultisigUnsupported.to_string(),
         ];
 
-        for key in cases.iter() {
-            let result = extract_slip132_prefix(key);
+        assert!(messages[0].starts_with("Base58 error:"));
+        assert!(messages[1].starts_with("BIP32 error:"));
+        assert_eq!(messages[2], "Unknown SLIP-132 prefix");
+        assert_eq!(messages[3], "Extended private keys are unsupported");
+        assert_eq!(
+            messages[4],
+            "Extended public keys for multisig are unsupported. Use descriptors instead"
+        );
+    }
+
+    #[test]
+    fn test_helpers_with_invalid_private_and_multisig_keys() {
+        assert_eq!(is_xpub_mainnet(XPRIV).unwrap_err(), Error::XprivUnsupported);
+        assert_eq!(
+            is_xpub_mainnet(YPUB_MULTISIG).unwrap_err(),
+            Error::XpubMultisigUnsupported
+        );
+        assert_eq!(
+            generate_descriptor_from_xpub(XPRIV, false).unwrap_err(),
+            Error::XprivUnsupported
+        );
+        assert_eq!(
+            generate_descriptor_from_xpub(YPUB_MULTISIG, false).unwrap_err(),
+            Error::XpubMultisigUnsupported
+        );
+    }
+
+    #[test]
+    fn test_check_unknown_slip32_prefix_error() {
+        for key in get_unknown_prefix_keys() {
+            let result = extract_slip132_prefix(&key);
             assert_eq!(result.err().unwrap(), Error::UnknownSlip32Prefix);
         }
     }
