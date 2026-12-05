@@ -1038,6 +1038,7 @@ where
         Some(PeerInfo {
             id: *peer_id,
             address: peer.address.as_bitcoin_socket_addr().clone(),
+            network: peer.address.network_name(),
             services: format!("{:016x}", peer.services.to_u64()),
             services_names: service_flags_strings(&peer.services),
             relay_txs: false,

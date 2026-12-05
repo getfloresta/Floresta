@@ -632,6 +632,7 @@ mod tests {
         let client = MockRpcClient::new();
         let peer_info = vec![PeerInfo {
             address: "address".to_string(),
+            network: "ipv4".to_string(),
             id: 1,
             initial_height: 100,
             kind: "kind".to_string(),

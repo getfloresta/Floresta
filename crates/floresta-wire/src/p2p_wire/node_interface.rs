@@ -42,6 +42,7 @@ pub struct PeerInfo {
     pub id: u32,
     #[serde(serialize_with = "serialize_addr")]
     pub address: BitcoinSocketAddr,
+    pub network: &'static str,
     pub services: String,
     #[serde(rename = "servicesnames")]
     pub services_names: Vec<String>,

@@ -43,6 +43,9 @@ pub struct PeerInfo {
     /// The network address for this peer.
     #[serde(rename = "addr")]
     pub address: String,
+    /// The network this peer is reached through: ipv4, ipv6, onion, i2p, cjdns or
+    /// not_publicly_routable.
+    pub network: String,
     /// Hex-encoded bitfield with the services this peer advertises.
     pub services: String,
     /// Human-readable names for the recognized services this peer advertises.

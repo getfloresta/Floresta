@@ -16,6 +16,7 @@ from test_framework.util import (
 EXPECTED_KEYS = {
     "id",
     "addr",
+    "network",
     "services",
     "servicesnames",
     "version",
@@ -40,6 +41,8 @@ EXPECTED_KINDS = {
     "addr-fetch",
 }
 
+EXPECTED_NETWORKS = {"ipv4", "ipv6", "onion", "i2p", "cjdns", "not_publicly_routable"}
+
 EXPECTED_PEER_INFO = {
     "relaytxes": False,
     "inbound": False,
@@ -48,6 +51,7 @@ EXPECTED_PEER_INFO = {
     "permissions": [],
     "connection_type": "manual",
     "state": "Ready",
+    "network": "not_publicly_routable",
 }
 
 
@@ -56,6 +60,7 @@ def assert_peer_info_shape(peer):
     assert set(peer.keys()) == EXPECTED_KEYS
     assert isinstance(peer["id"], int)
     assert isinstance(peer["addr"], str)
+    assert peer["network"] in EXPECTED_NETWORKS
     assert isinstance(peer["services"], str)
     assert isinstance(peer["servicesnames"], list)
     assert isinstance(peer["version"], int)
