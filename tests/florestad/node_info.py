@@ -31,6 +31,8 @@ def test_node_info(florestad_bitcoind):
     assert bitcoind_peer["version"] == bitcoind.rpc.get_networkinfo()["protocolversion"]
     assert bitcoind_peer["network"] == "not_publicly_routable"
     assert bitcoind_peer["addrbind"] == floresta_peer["addr"]
+    # bitcoind sends an empty address to peers that aren't publicly routable
+    assert "addrlocal" not in bitcoind_peer
     assert bitcoind_peer["addr"] == bitcoind.p2p_url
     assert bitcoind_peer["connection_type"] == "manual"
     assert_bitcoind_service_fields(bitcoind_peer)

@@ -212,6 +212,7 @@ pub struct Peer<T: AsyncWrite + Unpin + Send + Sync> {
     cancellation_sender: Option<oneshot::Sender<()>>,
     transport_protocol: TransportProtocol,
     address_bind: Option<SocketAddr>,
+    address_local: Option<SocketAddr>,
     timeouts: PeerTimeouts,
 }
 
@@ -713,6 +714,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
                             kind: self.kind,
                             transport_protocol: self.transport_protocol,
                             address_bind: self.address_bind,
+                            address_local: self.address_local,
                         }),
                         time,
                     );
@@ -806,6 +808,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
             cancellation_sender: Some(cancellation_sender),
             transport_protocol,
             address_bind,
+            address_local: None,
             timeouts: PeerTimeouts::default(),
         };
 
@@ -828,6 +831,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
         self.blocks_only = !version.relay;
         self.current_best_block = version.start_height;
         self.services = version.services;
+        self.address_local = peer_utils::decode_address_local(&version.receiver);
         if version.version >= PROTOCOL_VERSION {
             self.write(NetworkMessage::SendAddrV2).await?;
         }
@@ -846,6 +850,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
 pub(super) mod peer_utils {
     use core::net::IpAddr;
     use core::net::Ipv4Addr;
+    use core::net::Ipv6Addr;
     use core::net::SocketAddr;
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
@@ -864,6 +869,25 @@ pub(super) mod peer_utils {
     /// [ping](NetworkMessage::Ping). Note that the nonce received in the ping must be reused in the pong.
     pub(super) fn make_pong(nonce: u64) -> NetworkMessage {
         NetworkMessage::Pong(nonce)
+    }
+
+    /// Decodes the address a peer reports for us in its `version` message as Bitcoin Core does,
+    /// returning [`None`] for the addresses Core considers invalid.
+    ///
+    /// [`Address::socket_addr`] isn't used because it also turns IPv4-compatible addresses,
+    /// such as `::1`, into IPv4.
+    pub(super) fn decode_address_local(receiver: &Address) -> Option<SocketAddr> {
+        let ipv6 = Ipv6Addr::from(receiver.address);
+        // Tor v2 (OnionCat), Bitcoin Core's internal prefix and RFC 3849 documentation
+        let invalid_prefix = matches!(
+            ipv6.segments(),
+            [0xfd87, 0xd87e, 0xeb43, ..] | [0xfd6b, 0x88c0, 0x8724, ..] | [0x2001, 0x0db8, ..]
+        );
+        let ip = ipv6.to_canonical();
+        if invalid_prefix || ip.is_unspecified() || ip == IpAddr::V4(Ipv4Addr::BROADCAST) {
+            return None;
+        }
+        Some(SocketAddr::new(ip, receiver.port))
     }
 
     /// Build the [version](NetworkMessage::Version) message used to perform the peer connection
@@ -927,6 +951,7 @@ pub struct Version {
     pub kind: ConnectionKind,
     pub transport_protocol: TransportProtocol,
     pub address_bind: Option<SocketAddr>,
+    pub address_local: Option<SocketAddr>,
 }
 
 /// Messages passed from different modules to the main node to process. They should minimal
@@ -974,11 +999,13 @@ pub enum PeerMessages {
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
+    use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::Duration;
     use std::time::Instant;
 
     use bitcoin::Network;
+    use bitcoin::p2p::Address;
     use bitcoin::p2p::ServiceFlags;
     use bitcoin::p2p::address::AddrV2;
     use bitcoin::p2p::message::NetworkMessage;
@@ -1074,6 +1101,7 @@ mod tests {
             current_best_block: 0,
             transport_protocol: TransportProtocol::V1,
             address_bind: None,
+            address_local: None,
             cancellation_sender: Some(cancellation_sender),
             timeouts,
         };
@@ -1245,5 +1273,37 @@ mod tests {
         // The loop only pings when nothing is in flight, so the two deadlines compose
         // independently and the ordering is a policy choice, not a correctness invariant.
         assert!(defaults.ping_timeout < defaults.send_ping_timeout);
+    }
+
+    #[test]
+    /// The address a peer reports for us is decoded and validated as Bitcoin Core does.
+    fn test_decode_address_local() {
+        let decode = |s: &str| {
+            let socket = s.parse::<SocketAddr>().unwrap();
+            peer_utils::decode_address_local(&Address::new(&socket, ServiceFlags::NONE))
+        };
+        let addr = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
+
+        // IPv4-mapped becomes IPv4; loopback and port zero are valid
+        assert_eq!(decode("[::ffff:127.0.0.1]:0"), addr("127.0.0.1:0"));
+        // `::1` stays IPv6, unlike with `Address::socket_addr`
+        assert_eq!(decode("[::1]:8333"), addr("[::1]:8333"));
+        // Next to Bitcoin Core's internal prefix (fd6b:88c0:8724::/48), but outside it
+        assert_eq!(
+            decode("[fd6b:88c0:8725::1]:1"),
+            addr("[fd6b:88c0:8725::1]:1")
+        );
+
+        // Addresses Bitcoin Core considers invalid
+        for invalid in [
+            "0.0.0.0:8333",
+            "[::]:8333",
+            "255.255.255.255:8333",
+            "[2001:db8::1]:8333",
+            "[fd87:d87e:eb43::1]:8333",
+            "[fd6b:88c0:8724::1]:8333",
+        ] {
+            assert_eq!(decode(invalid), None, "{invalid}");
+        }
     }
 }

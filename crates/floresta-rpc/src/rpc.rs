@@ -633,6 +633,7 @@ mod tests {
         let peer_info = vec![PeerInfo {
             address: "address".to_string(),
             address_bind: Some("127.0.0.1:38332".to_string()),
+            address_local: Some("127.0.0.1:38333".to_string()),
             network: "ipv4".to_string(),
             id: 1,
             initial_height: 100,

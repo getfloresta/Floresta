@@ -80,6 +80,7 @@ mod tests {
                 banscore: 0,
                 transport_protocol: TransportProtocol::V2,
                 address_bind: None,
+                address_local: None,
             },
         );
 
@@ -98,6 +99,7 @@ mod tests {
             kind,
             transport_protocol: TransportProtocol::V2,
             address_bind: None,
+            address_local: None,
         }
     }
 

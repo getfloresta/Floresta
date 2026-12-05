@@ -119,6 +119,7 @@ impl SimulatedPeer {
             kind: ConnectionKind::OutboundFullRelay(service_flags::UTREEXO.into()),
             transport_protocol: TransportProtocol::V2,
             address_bind: None,
+            address_local: None,
         };
 
         self.node_tx
@@ -226,6 +227,7 @@ pub fn spawn_peer(
         _last_message: Instant::now(),
         transport_protocol: TransportProtocol::V2,
         address_bind: None,
+        address_local: None,
     }
 }
 
@@ -833,6 +835,7 @@ mod tests {
                 _last_message: Instant::now(),
                 transport_protocol: TransportProtocol::V2,
                 address_bind: None,
+                address_local: None,
             }
         }
 

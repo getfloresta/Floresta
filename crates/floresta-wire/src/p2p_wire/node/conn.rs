@@ -243,6 +243,7 @@ where
                 // Will be downgraded to V1 if the V2 handshake fails, and we allow fallback
                 transport_protocol: TransportProtocol::V2,
                 address_bind: None,
+                address_local: None,
             },
         );
 

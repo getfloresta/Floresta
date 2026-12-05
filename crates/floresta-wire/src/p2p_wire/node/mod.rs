@@ -328,6 +328,9 @@ pub struct LocalPeerView {
 
     /// Our local address of the socket used for this connection, if known
     pub(crate) address_bind: Option<SocketAddr>,
+
+    /// Our address and port as reported by this peer in its `version` message, if valid
+    pub(crate) address_local: Option<SocketAddr>,
 }
 
 impl LocalPeerView {
