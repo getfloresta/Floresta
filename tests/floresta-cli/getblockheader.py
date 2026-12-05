@@ -65,7 +65,7 @@ class TestGetBlockheader:
         block_count = self.bitcoind.rpc.get_block_count()
         start = time.time()
         while time.time() - start < TIMEOUT_SECONDS:
-            florestad_count = self.florestad.rpc.get_block_count()
+            florestad_count = self.florestad.rpc.get_blockchain_info()["headers"]
             if florestad_count == block_count:
                 break
             time.sleep(0.5)

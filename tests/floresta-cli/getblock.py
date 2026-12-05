@@ -10,7 +10,7 @@ import time
 import random
 from typing import Any
 import pytest
-from test_framework.util import compare_fields
+from test_framework.util import compare_fields, wait_until
 
 
 class TestGetBlock:
@@ -43,7 +43,9 @@ class TestGetBlock:
 
         block_count = self.bitcoind.rpc.get_block_count()
 
-        self.node_manager.wait_for_sync_nodes(is_finished_ibd=False)
+        wait_until(
+            lambda: self.florestad.rpc.get_blockchain_info()["headers"] == block_count
+        )
 
         self.log.info("Testing getblock RPC in the genesis block")
         self.compare_block(0)
