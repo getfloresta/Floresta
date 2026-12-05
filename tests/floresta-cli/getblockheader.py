@@ -65,12 +65,12 @@ class TestGetBlockheader:
         block_count = self.bitcoind.rpc.get_block_count()
         start = time.time()
         while time.time() - start < TIMEOUT_SECONDS:
-            florestad_count = self.florestad.rpc.get_block_count()
-            if florestad_count == block_count:
+            florestad_headers = self.florestad.rpc.get_blockchain_info()["headers"]
+            if florestad_headers == block_count:
                 break
             time.sleep(0.5)
 
-        assert florestad_count == block_count
+        assert florestad_headers == block_count
 
         self.log.info("Testing getblockheader RPC in the genesis block")
         self.validate_block_header(0)
