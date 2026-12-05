@@ -29,6 +29,7 @@ Returns a JSON array of objects, each representing a connected peer with the fol
 
 - `id` - (numeric) This peer's unique identifier in the node's peer manager. This is useful for commands like `disconnectnode` which can target a peer by its ID.
 - `addr` - (string) The network address and port for this peer (e.g., "192.168.1.5:8333"). This helps identify where the connection is established.
+- `addrbind` - (string, optional) Our local socket address and port for this connection (e.g., "127.0.0.1:54321" or "[::1]:54321"). For a proxied connection this is the local endpoint of the socket to the proxy. Omitted when the local address is unavailable.
 - `network` - (string) The peer address's network class: "ipv4", "ipv6", "onion", "i2p", "cjdns", or "not_publicly_routable". IPv4-mapped IPv6 addresses are classified as IPv4; routable NAT64, SIIT, 6to4, and Teredo addresses also report "ipv4". Loopback and private addresses report "not_publicly_routable".
 - `services` - (string) A 16-character hexadecimal bitfield with the services this peer advertises (e.g., "0000000000000c09"). This indicates what capabilities the peer supports and what data we can request from them.
 - `servicesnames` - (array of strings) Human-readable names for the recognized services this peer advertises (e.g., "NETWORK", "WITNESS", "P2P_V2"). Unknown service bits are still represented in `services`.

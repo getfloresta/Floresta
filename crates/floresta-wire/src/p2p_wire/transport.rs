@@ -4,6 +4,7 @@ use core::fmt;
 use core::fmt::Debug;
 use core::fmt::Display;
 use core::fmt::Formatter;
+use core::net::SocketAddr;
 use std::io;
 
 use bip324::Role;
@@ -52,8 +53,15 @@ use crate::address_man::LocalAddress;
 
 type TcpReadTransport = ReadTransport<BufReader<ReadHalf<TcpStream>>>;
 type TcpWriteTransport = WriteTransport<WriteHalf<TcpStream>>;
-type TransportResult =
-    Result<(TcpReadTransport, TcpWriteTransport, TransportProtocol), TransportError>;
+type TransportResult = Result<
+    (
+        TcpReadTransport,
+        TcpWriteTransport,
+        TransportProtocol,
+        Option<SocketAddr>,
+    ),
+    TransportError,
+>;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 /// A wrapper type for a network checksum
@@ -273,6 +281,7 @@ async fn try_connection<A: ToSocketAddrs>(
     // thus reducing the amount of packages going through
     // the network.
     tcp_stream.set_nodelay(false)?;
+    let address_bind = tcp_stream.local_addr().ok();
 
     let peer_addr = match tcp_stream.peer_addr() {
         Ok(addr) => addr.to_string(),
@@ -288,6 +297,7 @@ async fn try_connection<A: ToSocketAddrs>(
                 ReadTransport::V1(reader, network),
                 WriteTransport::V1(writer, network),
                 TransportProtocol::V1,
+                address_bind,
             ))
         }
         false => match Protocol::new(network.magic(), Role::Initiator, None, None, reader, writer)
@@ -300,6 +310,7 @@ async fn try_connection<A: ToSocketAddrs>(
                     ReadTransport::V2(reader_protocol),
                     WriteTransport::V2(writer_protocol),
                     TransportProtocol::V2,
+                    address_bind,
                 ))
             }
             Err(e) => {
@@ -359,6 +370,7 @@ async fn try_proxy_connection<A: ToSocketAddrs + Clone + Debug>(
     force_v1: bool,
 ) -> TransportResult {
     let proxy = TcpStream::connect(proxy_addr.clone()).await?;
+    let address_bind = proxy.local_addr().ok();
     let stream = Socks5StreamBuilder::connect(proxy, target_addr, port).await?;
     let (reader, writer) = tokio::io::split(stream);
     let reader = BufReader::new(reader);
@@ -371,6 +383,7 @@ async fn try_proxy_connection<A: ToSocketAddrs + Clone + Debug>(
                 ReadTransport::V1(reader, network),
                 WriteTransport::V1(writer, network),
                 TransportProtocol::V1,
+                address_bind,
             ))
         }
         false => match Protocol::new(network.magic(), Role::Initiator, None, None, reader, writer)
@@ -385,6 +398,7 @@ async fn try_proxy_connection<A: ToSocketAddrs + Clone + Debug>(
                     ReadTransport::V2(reader_protocol),
                     WriteTransport::V2(writer_protocol),
                     TransportProtocol::V2,
+                    address_bind,
                 ))
             }
             Err(e) => {

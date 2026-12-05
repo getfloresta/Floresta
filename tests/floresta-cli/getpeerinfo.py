@@ -16,6 +16,7 @@ from test_framework.util import (
 EXPECTED_KEYS = {
     "id",
     "addr",
+    "addrbind",
     "network",
     "services",
     "servicesnames",
@@ -60,6 +61,7 @@ def assert_peer_info_shape(peer):
     assert set(peer.keys()) == EXPECTED_KEYS
     assert isinstance(peer["id"], int)
     assert isinstance(peer["addr"], str)
+    assert isinstance(peer["addrbind"], str)
     assert peer["network"] in EXPECTED_NETWORKS
     assert isinstance(peer["services"], str)
     assert isinstance(peer["servicesnames"], list)

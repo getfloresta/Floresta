@@ -806,6 +806,7 @@ mod tests {
                     banscore: 0,
                     _last_message: Instant::now(),
                     transport_protocol: TransportProtocol::V2,
+                    address_bind: None,
                 },
             );
         }

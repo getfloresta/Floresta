@@ -165,6 +165,7 @@ impl<Blockchain: RpcChain> NetworkRpc for RpcImpl<Blockchain> {
                 time_offset: info.time_offset,
                 version: info.protocol_version,
                 network: info.network.to_string(),
+                address_bind: info.address_bind.map(|addr| addr.to_string()),
             })
             .collect();
 

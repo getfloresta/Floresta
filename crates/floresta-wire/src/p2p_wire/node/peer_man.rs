@@ -365,6 +365,7 @@ where
                 peer_data.height = version.blocks;
                 peer_data.protocol_version = version.protocol_version;
                 peer_data.transport_protocol = version.transport_protocol;
+                peer_data.address_bind = version.address_bind;
             }
 
             let locator = self.chain.get_block_locator()?;
@@ -400,6 +401,7 @@ where
             peer_data.time_offset = version.time_offset;
             peer_data.protocol_version = version.protocol_version;
             peer_data.transport_protocol = version.transport_protocol;
+            peer_data.address_bind = version.address_bind;
 
             // If this peer doesn't have basic services, we disconnect it
             if let ConnectionKind::OutboundFullRelay(needs)
@@ -1038,6 +1040,7 @@ where
         Some(PeerInfo {
             id: *peer_id,
             address: peer.address.as_bitcoin_socket_addr().clone(),
+            address_bind: peer.address_bind,
             network: peer.address.network_name(),
             services: format!("{:016x}", peer.services.to_u64()),
             services_names: service_flags_strings(&peer.services),

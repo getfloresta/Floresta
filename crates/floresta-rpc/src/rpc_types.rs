@@ -43,6 +43,9 @@ pub struct PeerInfo {
     /// The network address for this peer.
     #[serde(rename = "addr")]
     pub address: String,
+    /// Our local address and port for the connection with this peer.
+    #[serde(rename = "addrbind", skip_serializing_if = "Option::is_none")]
+    pub address_bind: Option<String>,
     /// The network this peer is reached through: ipv4, ipv6, onion, i2p, cjdns or
     /// not_publicly_routable.
     pub network: String,

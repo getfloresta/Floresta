@@ -4,6 +4,7 @@ use core::fmt;
 use core::fmt::Debug;
 use core::fmt::Display;
 use core::fmt::Formatter;
+use core::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -210,6 +211,7 @@ pub struct Peer<T: AsyncWrite + Unpin + Send + Sync> {
     // This is kept as an option to avoid the need to keep the other half around during tests.
     cancellation_sender: Option<oneshot::Sender<()>>,
     transport_protocol: TransportProtocol,
+    address_bind: Option<SocketAddr>,
     timeouts: PeerTimeouts,
 }
 
@@ -710,6 +712,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
                             time_offset: self.time_offset,
                             kind: self.kind,
                             transport_protocol: self.transport_protocol,
+                            address_bind: self.address_bind,
                         }),
                         time,
                     );
@@ -771,6 +774,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
         our_best_block: u32,
         cancellation_sender: tokio::sync::oneshot::Sender<()>,
         transport_protocol: TransportProtocol,
+        address_bind: Option<SocketAddr>,
     ) -> JoinHandle<Result<Peer<W>>> {
         let peer = Peer {
             address,
@@ -801,6 +805,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
             our_best_block,
             cancellation_sender: Some(cancellation_sender),
             transport_protocol,
+            address_bind,
             timeouts: PeerTimeouts::default(),
         };
 
@@ -921,6 +926,7 @@ pub struct Version {
     pub time_offset: i64,
     pub kind: ConnectionKind,
     pub transport_protocol: TransportProtocol,
+    pub address_bind: Option<SocketAddr>,
 }
 
 /// Messages passed from different modules to the main node to process. They should minimal
@@ -1067,6 +1073,7 @@ mod tests {
             our_user_agent: "/Floresta-test:0.0.0/".into(),
             current_best_block: 0,
             transport_protocol: TransportProtocol::V1,
+            address_bind: None,
             cancellation_sender: Some(cancellation_sender),
             timeouts,
         };

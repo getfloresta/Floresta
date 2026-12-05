@@ -1022,6 +1022,7 @@ mod tests {
                 protocol_version: 0,
                 banscore: 0,
                 transport_protocol: TransportProtocol::V2,
+                address_bind: None,
             },
         );
 
@@ -1050,6 +1051,7 @@ mod tests {
             time_offset: 0,
             kind,
             transport_protocol: TransportProtocol::V2,
+            address_bind: None,
         }
     }
 
