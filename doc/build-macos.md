@@ -28,7 +28,7 @@ On the Terminal, using Homebrew, run the following:
 brew update
 brew install boost cmake gcc pkgconf
 ```
-You'll need Rust and Cargo, refer to [this](https://www.rust-lang.org/) for more details. Minimum support version is rustc 1.74 and newer.
+You'll need Rust and Cargo, refer to [this](https://www.rust-lang.org/) for more details. The minimum supported Rust version is 1.85.0.
 
 ## Building
 
