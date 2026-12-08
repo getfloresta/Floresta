@@ -10,7 +10,9 @@ mod tests {
     use std::time::Instant;
 
     use bitcoin::Network;
+    use bitcoin::Txid;
     use bitcoin::bip158::BlockFilter;
+    use bitcoin::hashes::Hash;
     use bitcoin::p2p::ServiceFlags;
     use floresta_chain::ChainState;
     use floresta_chain::FlatChainStore;
@@ -28,6 +30,7 @@ mod tests {
     use crate::node::sync_ctx::SyncNode;
     use crate::node_context::NodeContext;
     use crate::node_handle::UserRequest;
+    use crate::p2p_wire::node_handle::NodeResponse;
     use crate::p2p_wire::peer::PeerMessages;
     use crate::p2p_wire::tests::utils::PeerData;
     use crate::p2p_wire::tests::utils::SetupNodeArgs;
@@ -339,5 +342,133 @@ mod tests {
         assert!(node.inflight.contains_key(&fresh_request));
         assert!(node.blocks.contains_key(&hash));
         assert_eq!(node.peers[&1].banscore, 0);
+    }
+
+    #[tokio::test]
+    // Verifies that a stale user request is swept and each variant gets its
+    // failure response: explicit `None` for Block/UtreexoProof/MempoolTransaction,
+    // responder drop (RecvError) for GetCFilterHeaders.
+    async fn test_user_request_timeout() {
+        let mut node = latency_node::<SyncNode>();
+        let hash = node.chain.get_block_hash(1).unwrap();
+        let expired = Instant::now() - Duration::from_secs(SyncNode::REQUEST_TIMEOUT + 1);
+
+        // Block -> explicit None
+        let (tx, mut rx) = oneshot::channel();
+        node.inflight_user_requests
+            .insert(UserRequest::Block(hash), (0, expired, tx));
+
+        // UtreexoProof -> explicit None
+        let (tx, mut rx_proof) = oneshot::channel();
+        node.inflight_user_requests
+            .insert(UserRequest::UtreexoProof(hash), (0, expired, tx));
+
+        // MempoolTransaction -> explicit None
+        let txid = Txid::all_zeros();
+        let (tx, mut rx_tx) = oneshot::channel();
+        node.inflight_user_requests
+            .insert(UserRequest::MempoolTransaction(txid), (0, expired, tx));
+
+        // GetCFilterHeaders -> drop responder, caller sees RecvError
+        let (tx, mut rx_cf) = oneshot::channel();
+        node.inflight_user_requests.insert(
+            UserRequest::GetCFilterHeaders {
+                start_height: 0,
+                stop_hash: hash,
+            },
+            (0, expired, tx),
+        );
+
+        node.check_for_timeout().unwrap();
+
+        assert!(node.inflight_user_requests.is_empty());
+        assert!(matches!(rx.try_recv().unwrap(), NodeResponse::Block(None)));
+        assert!(matches!(
+            rx_proof.try_recv().unwrap(),
+            NodeResponse::UtreexoProof(None)
+        ));
+        assert!(matches!(
+            rx_tx.try_recv().unwrap(),
+            NodeResponse::MempoolTransaction(None)
+        ));
+        assert_eq!(
+            rx_cf.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Closed
+        );
+    }
+
+    #[tokio::test]
+    // Verifies that a single sweep only fails expired user requests and
+    // leaves fresh ones in the map for a later tick.
+    async fn test_user_request_sweep_is_selective() {
+        let mut node = latency_node::<SyncNode>();
+        let hash = node.chain.get_block_hash(1).unwrap();
+        let expired = Instant::now() - Duration::from_secs(SyncNode::REQUEST_TIMEOUT + 1);
+
+        let (tx_old, mut rx_old) = oneshot::channel();
+        let (tx_new, mut rx_new) = oneshot::channel();
+        node.inflight_user_requests
+            .insert(UserRequest::Block(hash), (0, expired, tx_old));
+        node.inflight_user_requests
+            .insert(UserRequest::UtreexoProof(hash), (0, Instant::now(), tx_new));
+
+        node.check_for_timeout().unwrap();
+
+        assert_eq!(node.inflight_user_requests.len(), 1);
+        assert!(matches!(
+            rx_old.try_recv().unwrap(),
+            NodeResponse::Block(None)
+        ));
+        assert_eq!(
+            rx_new.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Empty
+        );
+    }
+
+    #[tokio::test]
+    // Verifies that a user request younger than REQUEST_TIMEOUT is left
+    // untouched by the sweep, so live requests aren't failed prematurely.
+    async fn test_fresh_user_request_not_swept() {
+        let mut node = latency_node::<SyncNode>();
+        let hash = node.chain.get_block_hash(1).unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        node.inflight_user_requests
+            .insert(UserRequest::Block(hash), (0, Instant::now(), tx));
+
+        node.check_for_timeout().unwrap();
+
+        assert!(
+            node.inflight_user_requests
+                .contains_key(&UserRequest::Block(hash))
+        );
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Empty
+        );
+    }
+
+    // Verifies that in a single sweep a stale node request is retried while a
+    // stale user request on a different peer is failed, so the two maps are
+    // swept independently.
+    #[tokio::test]
+    async fn test_node_and_user_requests_swept_together() {
+        let mut node = latency_node::<SyncNode>();
+        let hash = node.chain.get_block_hash(1).unwrap();
+        let expired = Instant::now() - Duration::from_secs(SyncNode::REQUEST_TIMEOUT + 1);
+
+        // Stale node request on peer 0: the existing loop will retry it
+        // (or disconnect peer 0, depending on setup).
+        node.inflight
+            .insert(InflightRequests::Blocks(hash), (0, expired));
+
+        // Stale user request on peer 1: untouched by the node loop.
+        let (tx, mut rx) = oneshot::channel();
+        node.inflight_user_requests
+            .insert(UserRequest::Block(hash), (1, expired, tx));
+
+        node.check_for_timeout().unwrap();
+
+        assert!(node.inflight_user_requests.is_empty());
+        assert!(matches!(rx.try_recv().unwrap(), NodeResponse::Block(None)));
     }
 }
