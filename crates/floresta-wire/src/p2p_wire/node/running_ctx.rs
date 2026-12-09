@@ -72,6 +72,7 @@ pub struct RunningNode {
 
 impl NodeContext for RunningNode {
     const REQUEST_TIMEOUT: u64 = 2 * 60;
+    const ASSUME_STALE: u64 = 30 * 60; // Three block intervals, like Core
 }
 
 impl Default for RunningNode {
@@ -626,7 +627,7 @@ where
     }
 
     /// This function checks how many time has passed since our last tip update, if it's
-    /// been more than 15 minutes, try to update it.
+    /// been more than `RunningNode::ASSUME_STALE` seconds, try to update it.
     fn check_for_stale_tip(&mut self) -> Result<(), WireError> {
         warn!("Potential stale tip detected, trying extra peers");
 
@@ -634,7 +635,7 @@ where
         // times-out. That yields an error, but doesn't ask the block again. Our last_block_request
         // will be pointing to a block that will never arrive, so we basically deadlock.
         self.last_block_request = self.chain.get_validation_index().unwrap();
-        // update this or we'll get this warning every second after 15 minutes without a block,
+        // update this or we'll get this warning every second after `ASSUME_STALE` without a block,
         // until we get a new block.
         self.last_tip_update = Instant::now();
         self.open_extra_connection()?;
