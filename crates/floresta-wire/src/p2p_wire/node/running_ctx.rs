@@ -637,7 +637,7 @@ where
         // update this or we'll get this warning every second after 15 minutes without a block,
         // until we get a new block.
         self.last_tip_update = Instant::now();
-        self.create_connection(ConnectionKind::Extra)?;
+        self.open_extra_connection()?;
         self.send_to_random_peer(
             NodeRequest::GetHeaders(self.chain.get_block_locator().unwrap()),
             ServiceFlags::NONE,
@@ -933,6 +933,7 @@ mod tests {
     use crate::address_man::AddressMan;
     use crate::address_man::AddressState;
     use crate::address_man::LocalAddress;
+    use crate::address_man::ReachableNetworks;
     use crate::node::ConnectionKind;
     use crate::node::InflightRequests;
     use crate::node::LocalPeerView;
@@ -942,6 +943,7 @@ mod tests {
     use crate::node::UtreexoNode;
     use crate::node::WitnessMode;
     use crate::node::running_ctx::RunningNode;
+    use crate::p2p_wire::error::WireError;
     use crate::p2p_wire::peer::PeerMessages;
     use crate::p2p_wire::peer::Version;
     use crate::p2p_wire::tests::signet_headers;
@@ -1051,6 +1053,51 @@ mod tests {
             kind,
             transport_protocol: TransportProtocol::V2,
         }
+    }
+
+    #[test]
+    fn stale_tip_check_asks_for_headers_without_extra_peer_address() {
+        let peer = 0;
+        let (mut node, mut receiver) =
+            test_node_with_peer(peer, ConnectionKind::OutboundFullRelay(ServiceFlags::NONE));
+        node.peer_ids.push(peer);
+
+        // The address manager is empty, so no extra peer can be opened.
+        node.check_for_stale_tip()
+            .expect("stale tip check should not fail without an extra peer address");
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(NodeRequest::GetHeaders(_))
+        ));
+    }
+
+    #[test]
+    fn open_extra_connection_returns_errors_other_than_no_addresses() {
+        let peer = 0;
+        let (mut node, _receiver) =
+            test_node_with_peer(peer, ConnectionKind::OutboundFullRelay(ServiceFlags::NONE));
+
+        // The only known address belongs to a peer we're already connected to.
+        node.address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        let address = LocalAddress::new(
+            "1.2.3.4:38333".parse().expect("test address should parse"),
+            0,
+            AddressState::NeverTried,
+            peer_services(),
+            1,
+        );
+        node.address_man
+            .push_addresses(std::slice::from_ref(&address));
+        node.peers
+            .get_mut(&peer)
+            .expect("peer should exist")
+            .address = address;
+
+        assert!(matches!(
+            node.open_extra_connection(),
+            Err(WireError::PeerAlreadyExists(_))
+        ));
     }
 
     #[test]
