@@ -15,7 +15,7 @@ apt-get update && apt-get install -y \
     libboost-all-dev
 ```
 
-You'll need Rust and Cargo, refer to [this](https://www.rust-lang.org/) for more details. Minimum support version is rustc 1.81 and newer.
+You'll need Rust and Cargo, refer to [this](https://www.rust-lang.org/) for more details. The minimum supported Rust version is 1.85.0.
 
 ## Building
 
