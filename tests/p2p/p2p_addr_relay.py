@@ -18,40 +18,9 @@ from test_framework.util import wait_until
 from test_framework.messages import CAddress
 
 
-class AddrReceiver(P2PInterface):
-    """
-    A custom P2P interface that listens for and validates address messages.
-    Tracks whether addr (v1) and addrv2 messages are received.
-    """
-
-    addr_received_and_checked = False
-    addrv2_received_and_checked = False
-
-    def __init__(self, support_addrv2=True):
-        super().__init__(support_addrv2=support_addrv2)
-
-    def on_addr(self, message):
-        # Floresta does not send peer addresses to other nodes
-        if len(message.addrs) == 0:
-            self.addr_received_and_checked = True
-
-    def on_addrv2(self, message):
-        # Floresta does not send peer addresses to other nodes
-        if len(message.addrs) == 0:
-            self.addrv2_received_and_checked = True
-
-    def wait_for_addr(self):
-        """Wait for an addr message to be received."""
-        self.wait_until(lambda: "addr" in self.last_message)
-
-    def wait_for_addrv2(self):
-        """Wait for an addrv2 message to be received."""
-        self.wait_until(lambda: "addrv2" in self.last_message)
-
-
 class TestP2pAddrRelay:
     """
-    Test that Floresta returns addresses when receiving GetAddr.
+    Test that Floresta relays addr messages and ignores GetAddr from its outbound peers.
     """
 
     # define attributes at class level to avoid "defined outside __init__" warnings
@@ -67,7 +36,7 @@ class TestP2pAddrRelay:
     def test_addr_relay(self, setup_logging, node_manager, florestad_node):
         """
         Test relay of addr and addrv2 messages, including handling of oversized messages and
-        responses to getaddr requests.
+        ignoring getaddr requests.
         """
         self.florestad = florestad_node
         self.log = setup_logging
@@ -140,22 +109,27 @@ class TestP2pAddrRelay:
             self.florestad.rpc.get_connectioncount() == 0
         ), "Floresta node should have no peers connected"
 
-        self.log.info("Testing getaddr message")
+        self.log.info("Testing that getaddr is ignored")
         self.p2p_receiver_v2 = self.node_manager.add_p2p_connection(
-            node=self.florestad, p2p_idx=0, p2p_conn=AddrReceiver()
+            node=self.florestad, p2p_idx=0, p2p_conn=P2PInterface()
         )
-        self.p2p_receiver_v2.send_without_ping(msg_getaddr())
-        self.p2p_receiver_v2.wait_for_addrv2()
-        assert self.p2p_receiver_v2.addrv2_received_and_checked
+        self.check_getaddr_ignored(self.p2p_receiver_v2, expected_peer_count=1)
 
         self.p2p_receiver_v1 = self.node_manager.add_p2p_connection(
             node=self.florestad,
             p2p_idx=1,
-            p2p_conn=AddrReceiver(support_addrv2=False),
+            p2p_conn=P2PInterface(support_addrv2=False),
         )
-        self.p2p_receiver_v1.send_without_ping(msg_getaddr())
-        self.p2p_receiver_v1.wait_for_addr()
-        assert self.p2p_receiver_v1.addr_received_and_checked
+        self.check_getaddr_ignored(self.p2p_receiver_v1, expected_peer_count=2)
+
+    def check_getaddr_ignored(self, p2p, expected_peer_count: int):
+        """Check that getaddr, even if repeated, gets no reply and the peer stays connected."""
+        for _ in range(2):
+            p2p.send_and_ping(msg_getaddr())
+            assert p2p.message_count["addr"] == 0, "getaddr should not be answered"
+            assert p2p.message_count["addrv2"] == 0, "getaddr should not be answered"
+            assert p2p.is_connected
+            assert self.floresta_has_peer_count(expected_peer_count=expected_peer_count)
 
     # pylint: disable=too-many-arguments, too-many-positional-arguments
     def check_addr_received(
