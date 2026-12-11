@@ -738,11 +738,8 @@ where
         }
     }
 
-    /// Checks whether some of our inflight requests have timed out.
-    ///
-    /// Disconnects unresponsive peers without banning them and retries their requests.
-    /// Manual peers keep their connection when requests time out.
-    /// Address timeouts only disconnect feeler peers.
+    /// Sweeps both inflight maps for stale entries. Node requests are retried or
+    /// their peers dropped; user requests are failed so callers stop waiting.
     pub(crate) fn check_for_timeout(&mut self) -> Result<(), WireError> {
         let now = Instant::now();
 
@@ -758,10 +755,21 @@ where
             _ => None,
         };
 
+        let user_timed_out_fn = |time: &Instant| {
+            now.duration_since(*time).as_secs() > T::REQUEST_TIMEOUT
+        };
+
         let timed_out: Vec<_> = self
             .inflight
             .iter()
             .filter_map(|(req, (_, time))| timed_out_fn(req, time))
+            .collect();
+
+        let user_timed_out: Vec<UserRequest> = self
+            .inflight_user_requests
+            .iter()
+            .filter(|(_, (_, time, _))| user_timed_out_fn(time))
+            .map(|(req, _)| req.clone())
             .collect();
 
         let mut retry_error = None;
@@ -807,6 +815,29 @@ where
                 self.inflight.insert(req, (peer, time));
                 // Retry the remaining requests before returning an error.
                 retry_error = Some(e);
+            }
+        }
+
+        for req in user_timed_out {
+            let Some((peer, _, responder)) = self.inflight_user_requests.remove(&req) else {
+                continue;
+            };
+
+            debug!("User request timed out: {req:?}, peer: {peer}");
+            match req {
+                UserRequest::Block(_) => {
+                    let _ = responder.send(NodeResponse::Block(None));
+                }
+                UserRequest::UtreexoProof(_) => {
+                    let _ = responder.send(NodeResponse::UtreexoProof(None));
+                }
+                UserRequest::MempoolTransaction(_) => {
+                    let _ = responder.send(NodeResponse::MempoolTransaction(None));
+                }
+                // No failure variant in NodeResponse for requests that reach this map
+                // (currently only GetCFilterHeaders). Dropping the responder gives the
+                // caller RecvError, same as a disconnect.
+                _ => {}
             }
         }
 
