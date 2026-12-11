@@ -7,6 +7,7 @@ This functional test cli utility interacts with a Floresta node through `getpeer
 """
 
 import pytest
+from test_framework.p2p import P2PInterface
 from test_framework.util import (
     assert_bitcoind_service_fields,
     compare_fields,
@@ -16,6 +17,8 @@ from test_framework.util import (
 EXPECTED_KEYS = {
     "id",
     "addr",
+    "addrbind",
+    "network",
     "services",
     "servicesnames",
     "version",
@@ -40,6 +43,8 @@ EXPECTED_KINDS = {
     "addr-fetch",
 }
 
+EXPECTED_NETWORKS = {"ipv4", "ipv6", "onion", "i2p", "cjdns", "not_publicly_routable"}
+
 EXPECTED_PEER_INFO = {
     "relaytxes": False,
     "inbound": False,
@@ -48,14 +53,19 @@ EXPECTED_PEER_INFO = {
     "permissions": [],
     "connection_type": "manual",
     "state": "Ready",
+    "network": "not_publicly_routable",
 }
 
 
 def assert_peer_info_shape(peer):
     """Assert the stable, documented fields returned for a peer."""
-    assert set(peer.keys()) == EXPECTED_KEYS
+    assert set(peer) - {"addrlocal"} == EXPECTED_KEYS
+    if "addrlocal" in peer:
+        assert isinstance(peer["addrlocal"], str)
     assert isinstance(peer["id"], int)
     assert isinstance(peer["addr"], str)
+    assert isinstance(peer["addrbind"], str)
+    assert peer["network"] in EXPECTED_NETWORKS
     assert isinstance(peer["services"], str)
     assert isinstance(peer["servicesnames"], list)
     assert isinstance(peer["version"], int)
@@ -122,3 +132,27 @@ def test_peer_info_automatic_peer(florestad_utreexod):
     peer = florestad.rpc.get_peerinfo()[0]
     assert_peer_info_shape(peer)
     assert peer["connection_type"] == "outbound-full-relay"
+
+
+class ReportingPeer(P2PInterface):
+    """A peer that reports an address for us different from our socket's."""
+
+    def peer_connect_send_version(self, services):
+        super().peer_connect_send_version(services)
+        addr_to = self.on_connection_send_msg.addrTo
+        addr_to.ip, addr_to.port = "203.0.113.9", 18333
+
+
+@pytest.mark.rpc
+def test_peer_info_addrlocal(florestad_node, node_manager):
+    """
+    Test that `addrlocal` is the address the peer reports for us in its `version`, not the
+    local end of our socket or the address the peer reports for itself.
+    """
+    wire = node_manager.add_p2p_connection(
+        node=florestad_node, p2p_conn=ReportingPeer(), p2p_idx=0
+    )
+
+    info = florestad_node.rpc.get_peerinfo()[0]
+    assert info["addrlocal"] == "203.0.113.9:18333"
+    assert info["addrbind"] == f"{wire.dstaddr}:{wire.dstport}"

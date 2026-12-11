@@ -14,6 +14,7 @@ pub mod sync_ctx;
 mod user_req;
 
 use core::fmt::Debug;
+use core::net::SocketAddr;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Deref;
@@ -324,6 +325,12 @@ pub struct LocalPeerView {
 
     /// The transport protocol this peer is using (v1 or v2)
     pub(crate) transport_protocol: TransportProtocol,
+
+    /// Our local address of the socket used for this connection, if known
+    pub(crate) address_bind: Option<SocketAddr>,
+
+    /// Our address and port as reported by this peer in its `version` message, if valid
+    pub(crate) address_local: Option<SocketAddr>,
 }
 
 impl LocalPeerView {

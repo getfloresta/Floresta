@@ -17,6 +17,8 @@
 //! testing other modules, and to allow people to reuse other crates without wire: simply
 //! re-implement the relevant parts of node interface and you are fine!
 
+use core::net::SocketAddr;
+
 use bitcoin::Block;
 use bitcoin::BlockHash;
 use bitcoin::Transaction;
@@ -42,6 +44,9 @@ pub struct PeerInfo {
     pub id: u32,
     #[serde(serialize_with = "serialize_addr")]
     pub address: BitcoinSocketAddr,
+    pub address_bind: Option<SocketAddr>,
+    pub address_local: Option<SocketAddr>,
+    pub network: &'static str,
     pub services: String,
     #[serde(rename = "servicesnames")]
     pub services_names: Vec<String>,
