@@ -198,7 +198,12 @@ async fn handle_json_rpc_request(
         }
         RpcMethods::GetTxOutProof => {
             let txids: Vec<Txid> = get_at(&params, 0, "txids")?;
-            let block_hash = get_optional(&params, 1, "block_hash")?;
+            let block_hash_key = if params.get("blockhash").is_some() {
+                "blockhash"
+            } else {
+                "block_hash"
+            };
+            let block_hash = get_optional(&params, 1, block_hash_key)?;
 
             state
                 .get_txout_proof(&txids, block_hash)
