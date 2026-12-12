@@ -29,6 +29,63 @@ def setup_nodes(
 class TestGetTxOutProof:
     """Tests for the gettxoutproof RPC command."""
 
+    @pytest.mark.parametrize("blockhash_key", ["block_hash", "blockhash"])
+    def test_named_blockhash_matches_positional(self, florestad_node, blockhash_key):
+        """Both block hash spellings must select the same block as positional params."""
+        rpc = florestad_node.rpc
+        block_hash = rpc.get_blockhash(0)
+        txid = rpc.get_block(block_hash)["tx"][0]
+
+        positional = rpc.noraise_raw_request(
+            {
+                "jsonrpc": "2.0",
+                "id": "positional",
+                "method": "gettxoutproof",
+                "params": [[txid], block_hash],
+            }
+        )
+        assert positional["status_code"] == 200, positional["body"]
+
+        named = rpc.noraise_raw_request(
+            {
+                "jsonrpc": "2.0",
+                "id": "named",
+                "method": "gettxoutproof",
+                "params": {"txids": [txid], blockhash_key: block_hash},
+            }
+        )
+        assert named["body"].get("result") == positional["body"]["result"], named[
+            "body"
+        ]
+        assert named["status_code"] == 200
+
+    @pytest.mark.parametrize(
+        "blockhash, status, error_code",
+        [(None, 404, -32099), ("invalid", 400, -32602)],
+    )
+    def test_named_blockhash_precedence(
+        self, florestad_node, blockhash, status, error_code
+    ):
+        """A present blockhash must not fall back to a valid block_hash alias."""
+        rpc = florestad_node.rpc
+        block_hash = rpc.get_blockhash(0)
+        txid = rpc.get_block(block_hash)["tx"][0]
+
+        response = rpc.noraise_raw_request(
+            {
+                "jsonrpc": "2.0",
+                "id": "precedence",
+                "method": "gettxoutproof",
+                "params": {
+                    "txids": [txid],
+                    "blockhash": blockhash,
+                    "block_hash": block_hash,
+                },
+            }
+        )
+        assert response["status_code"] == status, response["body"]
+        assert response["body"]["error"]["code"] == error_code
+
     def test_single_tx_blocks(self, setup_nodes):
         """
         Compare Floresta's merkle proofs against Bitcoin Core for
