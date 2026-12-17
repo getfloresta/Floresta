@@ -25,6 +25,7 @@ use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::cmp::Reverse;
 use core::cmp::min;
 use core::ops::Add;
 
@@ -54,6 +55,7 @@ use tracing::trace;
 use tracing::warn;
 
 use super::BlockchainInterface;
+use super::ChainTipInfo;
 use super::UpdatableChainstate;
 use super::chain_state_builder::BlockchainBuilderError;
 use super::chain_state_builder::ChainStateBuilder;
@@ -471,6 +473,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
 
         self.mark_chain_as_inactive(&current_best_block, fork_point.block_hash())?;
         self.mark_chain_as_active(&new_tip, fork_point.block_hash())?;
+        self.update_alt_tips(&current_best_block);
 
         self.change_active_chain(&new_tip, validation_index, depth, acc);
 
@@ -506,6 +509,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         let fork_hash = fork_point.block_hash();
         self.mark_chain_as_inactive(old_tip, fork_hash)?;
         self.mark_chain_as_active(new_tip, fork_hash)?;
+        self.update_alt_tips(old_tip);
 
         let mut header = *fork_point;
         while !self.is_genesis(&header) {
@@ -522,6 +526,21 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         self.update_ibd(IBDState::ProofSync);
 
         Ok(())
+    }
+
+    /// Keeps the alternative tips right after a reorg: tips now in the active chain leave, and
+    /// the old best tip becomes one.
+    fn update_alt_tips(&self, old_tip: &BlockHeader) {
+        let mut tips = read_lock!(self).best_block.alternative_tips.clone();
+        tips.push(old_tip.block_hash());
+        tips.retain(|tip| {
+            matches!(
+                self.get_disk_block_header(tip),
+                Ok(DiskBlockHeader::InFork(..))
+            )
+        });
+
+        write_lock!(self).best_block.alternative_tips = tips;
     }
 
     /// Changes the active chain to the new branch during a reorg
@@ -1215,12 +1234,55 @@ impl<PersistedState: ChainStore> BlockchainInterface for ChainState<PersistedSta
         Consensus::update_acc(&acc, block, height, proof, del_hashes)
     }
 
-    fn get_chain_tips(&self) -> Result<Vec<BlockHash>, Self::Error> {
-        let inner = read_lock!(self);
-        let mut tips = Vec::new();
+    fn get_chain_tips(&self) -> Result<Vec<ChainTipInfo>, Self::Error> {
+        let (best_height, best_hash, alt_tips) = {
+            let inner = read_lock!(self);
+            (
+                inner.best_block.depth,
+                inner.best_block.best_block,
+                inner.best_block.alternative_tips.clone(),
+            )
+        };
 
-        tips.push(inner.best_block.best_block);
-        tips.extend(inner.best_block.alternative_tips.iter());
+        let mut tips = Vec::with_capacity(1 + alt_tips.len());
+
+        // The active tip is always the first element, with branch_length 0.
+        tips.push(ChainTipInfo {
+            height: best_height,
+            hash: best_hash,
+            branch_length: 0,
+        });
+
+        for tip_hash in &alt_tips {
+            let fork_tip_height = self
+                .get_disk_block_header(tip_hash)?
+                .height()
+                .ok_or(BlockchainError::BlockNotPresent)?;
+
+            // A branch that reaches an invalid block, or no known block, is not a valid
+            // fork: leave it out instead of failing the whole call.
+            let fork_point = match self.find_fork_point(&self.get_block_header(tip_hash)?) {
+                Ok(fork_point) => fork_point,
+                Err(BlockchainError::InvalidTip(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            let fork_height = self
+                .get_disk_block_header(&fork_point.block_hash())?
+                .height()
+                .ok_or(BlockchainError::BlockNotPresent)?;
+
+            let tip = ChainTipInfo {
+                height: fork_tip_height,
+                hash: *tip_hash,
+                branch_length: fork_tip_height - fork_height,
+            };
+
+            // Insert sorted by height descending among the alternative tips (indices 1..).
+            let pos = tips[1..]
+                .binary_search_by_key(&Reverse(fork_tip_height), |t| Reverse(t.height))
+                .unwrap_or_else(|i| i);
+            tips.insert(1 + pos, tip);
+        }
 
         Ok(tips)
     }
@@ -3004,6 +3066,8 @@ mod test {
         // Only one tip so far (the main chain)
         let tips = chain.get_chain_tips().unwrap();
         assert_eq!(tips.len(), 1);
+        assert_eq!(tips[0].height, 10);
+        assert_eq!(tips[0].branch_length, 0);
 
         // Accept only 4 fork headers (less work than main chain: 4 < 5 blocks after fork point)
         for block in &long_chain[..4] {
@@ -3017,10 +3081,157 @@ mod test {
         // First tip is always the best block (main chain tip at height 10)
         let (best_height, best_hash) = chain.get_best_block().unwrap();
         assert_eq!(best_height, 10);
-        assert_eq!(tips[0], best_hash);
+        assert_eq!(tips[0].hash, best_hash);
+        assert_eq!(tips[0].height, 10);
+        assert_eq!(tips[0].branch_length, 0);
 
-        // Second tip is the fork tip (4th fork block)
-        assert_eq!(tips[1], long_chain[3].block_hash());
+        // Second tip is the fork tip (4th fork block, height 9, branching at height 5)
+        assert_eq!(tips[1].hash, long_chain[3].block_hash());
+        assert_eq!(tips[1].height, 9);
+        assert_eq!(tips[1].branch_length, 4);
+    }
+
+    #[test]
+    fn test_fork_tips_after_reorg() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+
+        let parse_blocks = |blocks: &[&str]| {
+            blocks
+                .iter()
+                .map(|s| deserialize_hex(s).unwrap())
+                .collect::<Vec<Block>>()
+        };
+
+        let short_chain = parse_blocks(&blocks[0]); // 10 blocks on genesis
+        let long_chain = parse_blocks(&blocks[1]); // 11 blocks forking from block 5
+
+        for block in &short_chain {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        // 4 fork headers are a fork tip, the 6th one reorgs onto the long chain
+        for block in &long_chain[..6] {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        let tips = chain.get_chain_tips().unwrap();
+        assert_eq!(tips.len(), 2);
+
+        // The long chain is active, its old fork tip is gone
+        assert_eq!(tips[0].hash, long_chain[5].block_hash());
+        assert_eq!(tips[0].height, 11);
+        assert_eq!(tips[0].branch_length, 0);
+
+        // The old main chain tip is now the fork tip, branching at height 5
+        assert_eq!(tips[1].hash, short_chain[9].block_hash());
+        assert_eq!(tips[1].height, 10);
+        assert_eq!(tips[1].branch_length, 5);
+
+        // Extending the active chain changes no fork tip
+        for block in &long_chain[6..] {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        let tips = chain.get_chain_tips().unwrap();
+        assert_eq!(tips.len(), 2);
+        assert_eq!(tips[0].hash, long_chain[10].block_hash());
+        assert_eq!(tips[0].height, 16);
+        assert_eq!(tips[1].hash, short_chain[9].block_hash());
+    }
+
+    #[test]
+    fn test_fork_tips_after_invalidate_block() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+
+        let parse_blocks = |blocks: &[&str]| {
+            blocks
+                .iter()
+                .map(|s| deserialize_hex(s).unwrap())
+                .collect::<Vec<Block>>()
+        };
+
+        let short_chain = parse_blocks(&blocks[0]); // 10 blocks on genesis
+        let long_chain = parse_blocks(&blocks[1]); // 11 blocks forking from block 5
+
+        for block in &short_chain {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        // A fork tip at height 9, branching at height 5
+        for block in &long_chain[..4] {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        // Invalidating above the fork point keeps the fork tip
+        chain.invalidate_block(short_chain[6].block_hash()).unwrap();
+
+        let tips = chain.get_chain_tips().unwrap();
+        assert_eq!(tips.len(), 2);
+        assert_eq!(tips[0].hash, short_chain[5].block_hash());
+        assert_eq!(tips[0].height, 6);
+        assert_eq!(tips[1].hash, long_chain[3].block_hash());
+        assert_eq!(tips[1].height, 9);
+        assert_eq!(tips[1].branch_length, 4);
+
+        // Invalidating below the fork point makes the fork invalid: it leaves the tips
+        chain.invalidate_block(short_chain[2].block_hash()).unwrap();
+
+        let tips = chain.get_chain_tips().unwrap();
+        assert_eq!(tips.len(), 1);
+        assert_eq!(tips[0].hash, short_chain[1].block_hash());
+        assert_eq!(tips[0].height, 2);
+        assert_eq!(tips[0].branch_length, 0);
+    }
+
+    #[test]
+    fn test_fork_tips_are_sorted_by_height() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+
+        let parse_blocks = |blocks: &[&str]| {
+            blocks
+                .iter()
+                .map(|s| deserialize_hex(s).unwrap())
+                .collect::<Vec<Block>>()
+        };
+
+        let short_chain = parse_blocks(&blocks[0]); // 10 blocks on genesis
+        let long_chain = parse_blocks(&blocks[1]); // 11 blocks forking from block 5
+
+        for block in &short_chain {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        // A fork tip at height 9, branching at height 5
+        for block in &long_chain[..4] {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        // A lower fork tip, accepted after the higher one, at height 5, branching at height 3
+        let version = short_chain[2].header.version.to_consensus();
+        let low_fork_1 = mined_regtest_child_of(&short_chain[2].header, version);
+        let low_fork_2 = mined_regtest_child_of(&low_fork_1, version);
+        chain.accept_header(low_fork_1).unwrap();
+        chain.accept_header(low_fork_2).unwrap();
+
+        let tips = chain.get_chain_tips().unwrap();
+        assert_eq!(tips.len(), 3);
+
+        // The active tip comes first, then the fork tips from the highest
+        assert_eq!(tips[0].hash, short_chain[9].block_hash());
+        assert_eq!(tips[0].height, 10);
+        assert_eq!(tips[0].branch_length, 0);
+        assert_eq!(tips[1].hash, long_chain[3].block_hash());
+        assert_eq!(tips[1].height, 9);
+        assert_eq!(tips[1].branch_length, 4);
+        assert_eq!(tips[2].hash, low_fork_2.block_hash());
+        assert_eq!(tips[2].height, 5);
+        assert_eq!(tips[2].branch_length, 2);
     }
 
     #[test]

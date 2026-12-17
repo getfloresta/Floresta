@@ -19,4 +19,9 @@ mod blockchain;
 mod control;
 mod network;
 mod raw_transaction;
+#[cfg(test)]
+// The getchaintips tests use part of the harness; the block-serving
+// `FakeNode` helpers have no user yet.
+#[allow(dead_code)]
+mod test_harness;
 mod wallet;
