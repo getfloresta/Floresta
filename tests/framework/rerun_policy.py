@@ -15,7 +15,7 @@ import os
 import subprocess
 
 import pytest
-from test_framework.rerun import start_attempt
+from test_framework.rerun import flaky_marker_kwargs, start_attempt
 
 pytest_plugins = ["pytester"]
 
@@ -40,11 +40,11 @@ def inner_session(pytester, monkeypatch):
     return pytester, temp_dir
 
 
-def run_inner(pytester, source):
+def run_inner(pytester, source, *args):
     """Run `source` as a test module with the rerun plugin loaded."""
     pytester.makepyfile(test_inner=source)
     return pytester.runpytest_subprocess(
-        "-p", "test_framework.rerun", "-p", "no:cacheprovider", "-r", "aR"
+        "-p", "test_framework.rerun", "-p", "no:cacheprovider", "-r", "aR", *args
     )
 
 
@@ -112,7 +112,7 @@ def test_rerun_starts_on_clean_datadir(inner_session):
         import pytest
         from test_framework.util import Utility
 
-        @pytest.mark.flaky(reruns=1)
+        @pytest.mark.flaky(issue=1438, reruns=1, reruns_delay=0)
         def test_chain(request):
             name = request.node.name
             data = os.path.join(os.environ["FLORESTA_TEMP_DIR"], "data", name)
@@ -132,3 +132,107 @@ def test_rerun_starts_on_clean_datadir(inner_session):
     (describe,) = os.listdir(temp_dir / "logs")
     kept = temp_dir / "logs" / describe / "test_chain.attempt-1" / "node.log"
     assert kept.read_text() == "attempt 1"
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["flaky", "flaky(reruns=2)", "flaky(issue='1466')", "flaky(3, issue=1466)"],
+)
+def test_flaky_needs_its_issue_as_keywords(inner_session, marker):
+    """A flaky marker without a numbered issue, or with positional args, stops collection."""
+    pytester, _ = inner_session
+    result = run_inner(
+        pytester,
+        f"""
+        import pytest
+
+        @pytest.mark.{marker}
+        def test_anything():
+            pass
+        """,
+    )
+
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines(["*test_anything*flaky*"])
+
+
+def test_flaky_refuses_class_scoped_nodes(inner_session):
+    """A rerun would reuse the nodes of a `shared_*` fixture, so marking it is refused."""
+    pytester, _ = inner_session
+    result = run_inner(
+        pytester,
+        """
+        import pytest
+
+        @pytest.fixture(scope="class")
+        def shared_node():
+            return object()
+
+        class TestShared:
+            @pytest.mark.flaky(issue=1466)
+            def test_anything(self, shared_node):
+                pass
+        """,
+    )
+
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines(["*test_anything*shared_node*"])
+
+
+def test_flaky_defaults():
+    """Unset arguments of a flaky marker get the suite's defaults."""
+    assert flaky_marker_kwargs("t", (), {"issue": 1466}, ()) == {
+        "issue": 1466,
+        "reruns": 3,
+        "reruns_delay": 2,
+        "reruns_delay_backoff_factor": 2,
+    }
+    assert flaky_marker_kwargs("t", (), {"issue": 1466, "reruns": 1}, ())["reruns"] == 1
+
+
+def test_flaky_reruns_any_failure_with_exponential_backoff(inner_session):
+    """
+    A flaky test is rerun on an assertion failure, and the wait before each
+    rerun doubles: 0.1 s, then 0.2 s.
+    """
+    pytester, _ = inner_session
+    result = run_inner(
+        pytester,
+        """
+        import time
+        import pytest
+
+        @pytest.mark.flaky(issue=1466, reruns=2, reruns_delay=0.1)
+        def test_backoff(request):
+            with open("attempts", "a") as attempts:
+                attempts.write(f"{time.monotonic()}\\n")
+            assert request.node.execution_count == 3
+        """,
+    )
+
+    assert outcomes(result) == {"passed": 1, "rerun": 2}
+    first, second, third = map(float, (pytester.path / "attempts").read_text().split())
+    assert 0.1 <= second - first < 0.2
+    assert 0.2 <= third - second < 0.4
+
+
+def test_flaky_test_runs_once_under_pdb(inner_session):
+    """
+    pytest-rerunfailures refuses reruns under `--pdb`, so a flaky test runs
+    once there instead of stopping the session.
+    """
+    pytester, _ = inner_session
+    result = run_inner(
+        pytester,
+        """
+        import pytest
+
+        @pytest.mark.flaky(issue=1466)
+        def test_debugged():
+            pass
+        """,
+        "--pdb",
+    )
+
+    assert result.ret == pytest.ExitCode.OK
+    assert outcomes(result) == {"passed": 1}

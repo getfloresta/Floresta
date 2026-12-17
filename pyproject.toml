@@ -32,6 +32,8 @@ python_functions = ["test_*"]
 
 addopts = [
     "-v",
+    "-r",
+    "aR",
     "-n 4",
     "--dist=loadscope",
     "--strict-markers",
