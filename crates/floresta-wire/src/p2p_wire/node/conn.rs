@@ -242,6 +242,8 @@ where
                 banscore: 0,
                 // Will be downgraded to V1 if the V2 handshake fails, and we allow fallback
                 transport_protocol: TransportProtocol::V2,
+                address_bind: None,
+                address_local: None,
             },
         );
 
@@ -285,7 +287,7 @@ where
             .ok_or(WireError::UnreachableNetwork)?;
         let address = (ip_addr, peer_address.get_port());
 
-        let (transport_reader, transport_writer, transport_protocol) =
+        let (transport_reader, transport_writer, transport_protocol, address_bind) =
             transport::connect(address, network, allow_v1_fallback).await?;
 
         let (cancellation_sender, cancellation_receiver) = oneshot::channel();
@@ -311,6 +313,7 @@ where
             our_best_block,
             cancellation_sender,
             transport_protocol,
+            address_bind,
         );
 
         Ok(())
@@ -331,7 +334,7 @@ where
         our_best_block: u32,
         allow_v1_fallback: bool,
     ) -> Result<(), WireError> {
-        let (transport_reader, transport_writer, transport_protocol) =
+        let (transport_reader, transport_writer, transport_protocol, address_bind) =
             transport::connect_proxy(proxy, peer_address.clone(), network, allow_v1_fallback)
                 .await?;
 
@@ -357,6 +360,7 @@ where
             our_best_block,
             cancellation_sender,
             transport_protocol,
+            address_bind,
         );
 
         Ok(())

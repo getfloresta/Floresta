@@ -186,6 +186,7 @@ async fn run_peer<R, W, M>(
         0,
         cancellation_tx,
         transport_protocol,
+        None,
     );
 
     let _ = peer_task.await.expect("peer task should not panic");

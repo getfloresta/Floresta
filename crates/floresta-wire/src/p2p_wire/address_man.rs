@@ -399,6 +399,46 @@ impl LocalAddress {
         true
     }
 
+    /// Returns the network this address belongs to, named as in Bitcoin Core's `getpeerinfo`
+    pub(crate) fn network_name(&self) -> &'static str {
+        // Bitcoin Core decodes IPv4-mapped IPv6 addresses as plain IPv4
+        if let AddrV2::Ipv6(ipv6) = self.as_addrv2() {
+            if let Some(ipv4) = ipv6.to_ipv4_mapped() {
+                return if Self::is_routable_ipv4(&ipv4) {
+                    "ipv4"
+                } else {
+                    "not_publicly_routable"
+                };
+            }
+        }
+
+        if !self.is_routable() {
+            return "not_publicly_routable";
+        }
+
+        match self.as_addrv2() {
+            AddrV2::Ipv4(_) => "ipv4",
+            AddrV2::Ipv6(ipv6) if Self::has_linked_ipv4(ipv6) => "ipv4",
+            AddrV2::Ipv6(_) => "ipv6",
+            AddrV2::TorV3(_) => "onion",
+            AddrV2::I2p(_) => "i2p",
+            AddrV2::Cjdns(_) => "cjdns",
+            AddrV2::TorV2(_) | AddrV2::Unknown(..) => "not_publicly_routable",
+        }
+    }
+
+    /// Whether this IPv6 address embeds an IPv4 one: NAT64 (RFC 6052), SIIT (RFC 6145),
+    /// 6to4 (RFC 3964) or Teredo (RFC 4380)
+    const fn has_linked_ipv4(ip: &Ipv6Addr) -> bool {
+        matches!(
+            ip.octets(),
+            [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, ..]
+                | [0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, ..]
+                | [0x20, 0x02, ..]
+                | [0x20, 0x01, 0x00, 0x00, ..]
+        )
+    }
+
     /// Return whether an address is good to connect to
     pub fn is_good_address(&self) -> bool {
         if !self.is_routable() {
@@ -1571,6 +1611,41 @@ mod test {
 
         for address in signet_address {
             assert!(address.is_routable(), "{address:?}");
+        }
+    }
+
+    #[test]
+    fn test_network_name() {
+        for (s, expected) in [
+            ("1.1.1.1:8333", "ipv4"),
+            ("127.0.0.1:8333", "not_publicly_routable"),
+            // Outside Teredo's 2001:0::/32, so it stays IPv6
+            ("[2001:4860:4860::8888]:8333", "ipv6"),
+            ("[::1]:8333", "not_publicly_routable"),
+            ("[::ffff:1.1.1.1]:8333", "ipv4"),
+            ("[::ffff:127.0.0.1]:8333", "not_publicly_routable"),
+            // NAT64, SIIT, 6to4 and Teredo addresses embed an IPv4 one
+            ("[64:ff9b::101:101]:8333", "ipv4"),
+            ("[::ffff:0:101:101]:8333", "ipv4"),
+            ("[2002:101:101::1]:8333", "ipv4"),
+            ("[2001:0:4136:e378:8000:63bf:3fff:fdd2]:8333", "ipv4"),
+            // The parser turns `fc`-prefixed IPv6 addresses into CJDNS ones
+            ("[fc00::1]:8333", "cjdns"),
+        ] {
+            let address = s.parse::<LocalAddress>().unwrap();
+            assert_eq!(address.network_name(), expected, "{s}");
+        }
+
+        for (addr, expected) in [
+            (AddrV2::TorV3([0; 32]), "onion"),
+            (AddrV2::I2p([0; 32]), "i2p"),
+            (
+                AddrV2::Cjdns("fe00::1".parse().unwrap()),
+                "not_publicly_routable",
+            ),
+        ] {
+            let address = LocalAddress::from(BitcoinSocketAddr::new(addr, 8333));
+            assert_eq!(address.network_name(), expected, "{address:?}");
         }
     }
 
