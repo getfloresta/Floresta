@@ -38,6 +38,7 @@ use floresta_rpc::rpc_types::GetTxOut;
 use floresta_rpc::rpc_types::ScriptPubKey;
 use floresta_wire::node_interface::ChainMethods;
 use miniscript::descriptor::checksum;
+use tracing::debug;
 
 use super::res::jsonrpc_interface::JsonRpcError;
 use super::server::RpcChain;
@@ -266,6 +267,8 @@ impl<Blockchain: RpcChain> BlockchainRpc for RpcImpl<Blockchain> {
             return Err(JsonRpcError::NoBlockFilters);
         };
 
+        debug!("Searching for {txid}:{vout}");
+
         self.wallet.cache_address(script.clone())?;
         let filter_key = script.to_bytes();
         let height_hint = height_hint.unwrap_or(0);
@@ -279,24 +282,23 @@ impl<Blockchain: RpcChain> BlockchainRpc for RpcImpl<Blockchain> {
             .map_err(|e| JsonRpcError::Filters(e.to_string()))?;
 
         for candidate in candidates {
-            let candidate = self.node.get_block(candidate).await;
-            let candidate = match candidate {
-                Err(e) => {
-                    return Err(JsonRpcError::Node(e.to_string()));
-                }
-                Ok(None) => {
-                    return Err(JsonRpcError::Node(format!(
-                        "BUG: block {candidate:?} is a match in our filters, but we can't get it?"
-                    )));
-                }
-                Ok(Some(candidate)) => candidate,
+            let found = self
+                .node
+                .get_block(candidate)
+                .await
+                .map_err(|e| JsonRpcError::Node(e.to_string()))?;
+
+            let Some(found) = found else {
+                return Err(JsonRpcError::Node(format!(
+                    "BUG: block {candidate:?} is a match in our filters, but we can't get it?"
+                )));
             };
 
-            let Ok(Some(height)) = self.chain.get_block_height(&candidate.block_hash()) else {
+            let Ok(Some(height)) = self.chain.get_block_height(&found.block_hash()) else {
                 return Err(JsonRpcError::BlockNotFound);
             };
 
-            self.wallet.block_process(&candidate, height)?;
+            self.wallet.block_process(&found, height)?;
         }
 
         self.get_tx_out(txid, vout, include_mempool).await
