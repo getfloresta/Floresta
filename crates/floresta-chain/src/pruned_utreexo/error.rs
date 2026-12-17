@@ -69,8 +69,14 @@ pub enum BlockchainError {
     /// The [`ChainState`](crate::ChainState)'s validation index is invalid.
     BadValidationIndex,
 
-    /// A [`ChainState`](crate::ChainState) operation overflowed.
+    /// A chainwork calculation overflowed the 256-bit `Work` type.
     OperationOverflow(ChainWorkOverflow),
+
+    /// A trait method was called on a type that doesn't implement it
+    ///
+    /// Some backends only implement part of a chain trait, e.g. a pruned
+    /// [`ChainState`](crate::ChainState) holds no full blocks or transactions.
+    Unsupported,
 }
 
 impl_error_from!(BlockchainError, ChainWorkOverflow, OperationOverflow);
@@ -98,11 +104,30 @@ impl Display for BlockchainError {
             Self::InvalidTip(e) => write!(f, "The ChainState's tip is invalid: {e}"),
             Self::BadValidationIndex => write!(f, "The ChainState's validation index is invalid"),
             Self::OperationOverflow(_) => write!(f, "A ChainState operation overflowed"),
+            Self::Unsupported => write!(f, "This operation is not supported by this backend"),
         }
     }
 }
 
-impl Error for BlockchainError {}
+impl Error for BlockchainError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::OperationOverflow(e) => Some(e),
+            Self::BlockNotPresent
+            | Self::OrphanOrInvalidBlock
+            | Self::BlockValidation(_)
+            | Self::TransactionError(_)
+            | Self::InvalidUtreexoProof
+            | Self::AccumulatorError(_)
+            | Self::UtreexoLeaf(_)
+            | Self::Database(_)
+            | Self::ChainNotInitialized
+            | Self::InvalidTip(_)
+            | Self::BadValidationIndex
+            | Self::Unsupported => None,
+        }
+    }
+}
 
 impl<T: DatabaseError> From<T> for BlockchainError {
     fn from(value: T) -> Self {
@@ -289,5 +314,27 @@ impl From<BlockExtError> for BlockValidationErrors {
 impl From<BlockExtError> for BlockchainError {
     fn from(value: BlockExtError) -> Self {
         Self::BlockValidation(value.into())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use core::error::Error;
+
+    use super::BlockchainError;
+    use crate::extensions::ChainWorkOverflow;
+
+    #[test]
+    fn operation_overflow_exposes_its_source() {
+        let err = BlockchainError::from(ChainWorkOverflow);
+
+        let source = err.source().expect("OperationOverflow has a source");
+        assert_eq!(source.to_string(), "chain work calculation overflowed");
+    }
+
+    #[test]
+    fn leaf_variants_have_no_source() {
+        assert!(BlockchainError::Unsupported.source().is_none());
+        assert!(BlockchainError::BlockNotPresent.source().is_none());
     }
 }
