@@ -55,6 +55,8 @@ use bitcoin::BlockHash;
 use bitcoin::block::Header;
 use bitcoin::network::Network;
 use bitcoin::p2p::ServiceFlags;
+use floresta_chain::BlockValidationErrors;
+use floresta_chain::BlockchainError;
 use floresta_chain::ChainBackend;
 use floresta_chain::CompactLeafData;
 use floresta_chain::proof_util;
@@ -174,8 +176,21 @@ where
             headers[0].block_hash()
         );
 
+        let mut too_new = false;
         for header in headers.iter() {
             if let Err(e) = self.chain.accept_header(*header) {
+                // A header too far in the future may become valid later, and our own clock
+                // may be the one at fault, so don't punish the peer. Stop processing the
+                // batch, as the next headers would fail as orphans.
+                if let BlockchainError::BlockValidation(BlockValidationErrors::TimeTooNew(hash)) = e
+                {
+                    warn!(
+                        "Header {hash} time is too far in the future, please check your system clock"
+                    );
+                    too_new = true;
+                    break;
+                }
+
                 error!("Error while downloading headers from peer={peer} err={e}");
 
                 self.disconnect_and_ban(peer)?;
@@ -196,6 +211,13 @@ where
             .or_insert(last);
 
         self.last_tip_update = Instant::now();
+
+        // Like Core, don't ask for more headers after a too-new one: they would bring the same
+        // header back. After `REQUEST_TIMEOUT` the periodic check asks again from our tip.
+        if too_new {
+            return Ok(());
+        }
+
         self.request_headers(last)
     }
 

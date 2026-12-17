@@ -13,6 +13,8 @@ use bitcoin::BlockHash;
 use bitcoin::bip158::BlockFilter;
 use bitcoin::p2p::ServiceFlags;
 use bitcoin::p2p::address::AddrV2Message;
+use floresta_chain::BlockValidationErrors;
+use floresta_chain::BlockchainError;
 use floresta_chain::ThreadSafeChain;
 use floresta_chain::proof_util;
 use floresta_chain::pruned_utreexo::BlockchainInterface;
@@ -824,7 +826,35 @@ where
                                 return Ok(());
                             }
 
-                            self.chain.accept_header(*header)?;
+                            if let Err(e) = self.chain.accept_header(*header) {
+                                match e {
+                                    // A header too far in the future may become valid later, and
+                                    // our own clock may be the one at fault, so don't punish the
+                                    // peer. Stop processing the batch, as the next headers would
+                                    // fail as orphans and trigger a ban.
+                                    BlockchainError::BlockValidation(
+                                        BlockValidationErrors::TimeTooNew(hash),
+                                    ) => {
+                                        warn!(
+                                            "Header {hash} time is too far in the future, please check your system clock"
+                                        );
+                                        break;
+                                    }
+
+                                    // Any other invalid header is a consensus violation, and Core
+                                    // punishes its peer (`BLOCK_INVALID_HEADER`, misbehaving).
+                                    BlockchainError::BlockValidation(e) => {
+                                        warn!(
+                                            "Invalid header {} from peer {peer}: {e}, banning it",
+                                            header.block_hash()
+                                        );
+                                        self.disconnect_and_ban(peer)?;
+                                        return Ok(());
+                                    }
+
+                                    e => return Err(e.into()),
+                                }
+                            }
 
                             // `accept_header` may change the best chain.
                             let (_, best_hash) = self.chain.get_best_block()?;
