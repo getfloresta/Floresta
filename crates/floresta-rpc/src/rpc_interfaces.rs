@@ -50,8 +50,7 @@ pub trait BlockchainRpc {
     #[doc = include_str!("../../../doc/rpc/getblockhash.md")]
     fn get_block_hash(&self, height: u32) -> Result<BlockHash, Self::Error>;
 
-    /// Return information about all known tips in the block tree, including the
-    /// main chain as well as orphaned branches.
+    #[doc = include_str!("../../../doc/rpc/getchaintips.md")]
     fn get_chain_tips(&self) -> Result<GetChainTips, Self::Error>;
 
     #[doc = include_str!("../../../doc/rpc/getdeploymentinfo.md")]
