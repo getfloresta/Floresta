@@ -19,4 +19,9 @@ mod blockchain;
 mod control;
 mod network;
 mod raw_transaction;
+#[cfg(test)]
+// Nothing uses the harness until the next commit; this keeps clippy's
+// `-D warnings` passing on this commit alone. Removed with its first user.
+#[allow(dead_code)]
+mod test_harness;
 mod wallet;
