@@ -7,8 +7,10 @@ use core::fmt::Formatter;
 
 use bitcoin::Block;
 use bitcoin::BlockHash;
+use bitcoin::CompactTarget;
 use bitcoin::Network;
 use bitcoin::OutPoint;
+use bitcoin::Target;
 use bitcoin::Transaction;
 use bitcoin::Txid;
 use bitcoin::Weight;
@@ -18,6 +20,7 @@ use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::constants::MAX_BLOCK_SIGOPS_COST;
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::ServiceFlags;
+use bitcoin::params::Params;
 use bitcoin::transaction::Version;
 use floresta_common::bhash;
 use floresta_common::prelude::Box;
@@ -207,6 +210,19 @@ pub trait HeaderExt {
     /// in hexadecimal format. This method ensures the version is returned as a
     /// properly formatted hexadecimal string, consistent with Bitcoin Core.
     fn get_version_hex(&self) -> String;
+
+    /// Whether this header's bits are a permitted successor to `prev_bits` at `height`.
+    ///
+    /// Mirrors Bitcoin Core's `PermittedDifficultyTransition` (pow.cpp): at a retarget
+    /// boundary the target may move by at most 4x in either direction (capped at the
+    /// network's proof-of-work limit); between boundaries it must not change at all.
+    /// Needs no timestamps or chain lookups, so it can run on headers not yet in storage.
+    fn permitted_difficulty_transition(
+        &self,
+        params: &Params,
+        height: u32,
+        prev_bits: CompactTarget,
+    ) -> bool;
 }
 
 /// Errors that can occur when using the `HeaderExt` methods.
@@ -328,6 +344,37 @@ impl HeaderExt for Header {
 
     fn get_version_hex(&self) -> String {
         serialize_hex(&(self.version.to_consensus() as u32).to_be())
+    }
+
+    fn permitted_difficulty_transition(
+        &self,
+        params: &Params,
+        height: u32,
+        prev_bits: CompactTarget,
+    ) -> bool {
+        // Min-difficulty networks (testnet3/4, regtest) may reset to the limit at any height.
+        if params.allow_min_difficulty_blocks {
+            return true;
+        }
+
+        if u64::from(height) % params.difficulty_adjustment_interval() != 0 {
+            return prev_bits == self.bits;
+        }
+
+        let old_target = Target::from_compact(prev_bits);
+        let observed = Target::from_compact(self.bits);
+        let max_target = Target::from_compact(
+            old_target
+                .max_transition_threshold(params)
+                .to_compact_lossy(),
+        );
+        if observed > max_target {
+            return false;
+        }
+
+        let min_target =
+            Target::from_compact(old_target.min_transition_threshold().to_compact_lossy());
+        observed >= min_target
     }
 }
 
@@ -1614,5 +1661,46 @@ mod tests {
 
         assert_eq!(block_sigop_cost(&block), 0);
         assert!(block.check_block_structure().is_ok());
+    }
+
+    /// The genesis header with `bits` swapped in.
+    fn header_with_bits(bits: u32) -> Header {
+        Header {
+            bits: CompactTarget::from_consensus(bits),
+            ..genesis_block(Network::Bitcoin).header
+        }
+    }
+
+    #[test]
+    fn difficulty_transition_off_boundary_requires_unchanged_bits() {
+        let params = Params::from(Network::Bitcoin);
+        let old = CompactTarget::from_consensus(0x1b04_04cb);
+        assert!(header_with_bits(0x1b04_04cb).permitted_difficulty_transition(&params, 1, old));
+        assert!(!header_with_bits(0x1b04_04cc).permitted_difficulty_transition(&params, 1, old));
+    }
+
+    #[test]
+    fn difficulty_transition_at_boundary_allows_at_most_four_x() {
+        let params = Params::from(Network::Bitcoin);
+        let old = CompactTarget::from_consensus(0x1b04_04cb);
+        let target = Target::from_compact(old);
+        let easiest = target.max_transition_threshold(&params).to_compact_lossy();
+        let hardest = target.min_transition_threshold().to_compact_lossy();
+        assert!(
+            header_with_bits(easiest.to_consensus())
+                .permitted_difficulty_transition(&params, 2016, old)
+        );
+        assert!(
+            header_with_bits(hardest.to_consensus())
+                .permitted_difficulty_transition(&params, 2016, old)
+        );
+        assert!(!header_with_bits(0x1c04_04cb).permitted_difficulty_transition(&params, 2016, old));
+    }
+
+    #[test]
+    fn min_difficulty_networks_allow_difficulty_changes() {
+        let params = Params::from(Network::Regtest);
+        let old = CompactTarget::from_consensus(0x1b04_04cb);
+        assert!(header_with_bits(0x1c04_04cb).permitted_difficulty_transition(&params, 1, old));
     }
 }
