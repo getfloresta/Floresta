@@ -78,6 +78,10 @@ impl<T: JsonRPCClient> BlockchainRpc for T {
         self.call(&RpcMethods::GetBlockHash, &params)
     }
 
+    fn get_chain_tips(&self) -> Result<GetChainTips> {
+        self.call(&RpcMethods::GetChainTips, &[])
+    }
+
     fn get_deployment_info(&self, blockhash: Option<BlockHash>) -> Result<GetDeploymentInfo> {
         let params = rpc_params([blockhash.into()]);
         self.call(&RpcMethods::GetDeploymentInfo, &params)
@@ -395,6 +399,24 @@ mod tests {
         assert_eq!(result_serialized, expected_result);
 
         assert_eq!(*client.method.borrow(), "getblockchaininfo");
+        assert!(client.params.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_get_chain_tips() {
+        let client = MockRpcClient::new();
+        let expected_result = serde_json::json!([{
+            "height": 10,
+            "hash": BlockHash::all_zeros().to_string(),
+            "branchlen": 0,
+            "status": "active",
+        }]);
+        client.set_result(expected_result.clone());
+
+        let result = client.get_chain_tips().unwrap();
+
+        assert_eq!(serde_json::to_value(result).unwrap(), expected_result);
+        assert_eq!(*client.method.borrow(), "getchaintips");
         assert!(client.params.borrow().is_empty());
     }
 

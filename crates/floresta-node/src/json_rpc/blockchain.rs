@@ -28,6 +28,8 @@ use floresta_chain::extensions::WorkExt;
 use floresta_domain::node_interface::ChainMethods;
 use floresta_domain::node_interface::NodeError;
 use floresta_rpc::rpc_interfaces::BlockchainRpc;
+use floresta_rpc::rpc_types::ChainTips;
+use floresta_rpc::rpc_types::ChainTipsStatus;
 use floresta_rpc::rpc_types::CoinbaseTransaction;
 use floresta_rpc::rpc_types::DeploymentInfo;
 use floresta_rpc::rpc_types::GetBlockHeaderRes;
@@ -35,6 +37,7 @@ use floresta_rpc::rpc_types::GetBlockHeaderVerbose;
 use floresta_rpc::rpc_types::GetBlockRes;
 use floresta_rpc::rpc_types::GetBlockVerboseOne;
 use floresta_rpc::rpc_types::GetBlockchainInfo;
+use floresta_rpc::rpc_types::GetChainTips;
 use floresta_rpc::rpc_types::GetDeploymentInfo;
 use floresta_rpc::rpc_types::GetTxOut;
 use floresta_rpc::rpc_types::ScriptPubKey;
@@ -510,6 +513,30 @@ impl<Blockchain: RpcChain> BlockchainRpc for RpcImpl<Blockchain> {
     // getblockstats
     // getchainstates
     // getchaintips
+    async fn get_chain_tips(&self) -> Result<GetChainTips, JsonRpcError> {
+        let tips = self
+            .chain
+            .get_chain_tips()
+            .map_err(|_| JsonRpcError::Chain)?;
+
+        let result = tips
+            .into_iter()
+            .enumerate()
+            .map(|(i, tip)| ChainTips {
+                height: tip.height.into(),
+                hash: tip.hash.to_string(),
+                branch_length: tip.branch_length.into(),
+                status: if i == 0 {
+                    ChainTipsStatus::Active
+                } else {
+                    ChainTipsStatus::HeadersOnly
+                },
+            })
+            .collect();
+
+        Ok(GetChainTips(result))
+    }
+
     // getchaintxstats
     // getdeploymentinfo
     async fn get_deployment_info(

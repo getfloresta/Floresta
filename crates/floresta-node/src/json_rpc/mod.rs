@@ -20,8 +20,8 @@ mod control;
 mod network;
 mod raw_transaction;
 #[cfg(test)]
-// Nothing uses the harness until the next commit; this keeps clippy's
-// `-D warnings` passing on this commit alone. Removed with its first user.
+// The getchaintips tests use part of the harness; the block-serving
+// `FakeNode` helpers have no user yet.
 #[allow(dead_code)]
 mod test_harness;
 mod wallet;

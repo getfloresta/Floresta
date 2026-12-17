@@ -174,6 +174,10 @@ async fn handle_json_rpc_request(
                 .await
                 .map(|h| serde_json::to_value(h).expect(SERIALIZATION_EXPECT_MSG))
         }
+        RpcMethods::GetChainTips => state
+            .get_chain_tips()
+            .await
+            .map(|v| serde_json::to_value(v).expect(SERIALIZATION_EXPECT_MSG)),
         RpcMethods::GetDeploymentInfo => {
             let blockhash = get_optional(&params, 0, "blockhash")?;
 
@@ -591,5 +595,96 @@ mod tests {
 
             assert_eq!(asm, *expected_asm);
         }
+    }
+}
+
+#[cfg(test)]
+mod get_chain_tips_tests {
+    use bitcoin::WPubkeyHash;
+    use bitcoin::hashes::Hash;
+    use floresta_chain::pruned_utreexo::UpdatableChainstate;
+
+    use super::*;
+    use crate::json_rpc::test_harness::FakeNode;
+    use crate::json_rpc::test_harness::RegtestChain;
+    use crate::json_rpc::test_harness::coinbase_only_block;
+    use crate::json_rpc::test_harness::rpc_server;
+    use crate::json_rpc::test_harness::test_datadir;
+
+    /// Blocks mined on top of genesis.
+    const BLOCKS: u32 = 10;
+
+    /// The height the fork branches from.
+    const FORK_POINT: u32 = 5;
+
+    fn script(byte: u8) -> ScriptBuf {
+        ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([byte; 20]))
+    }
+
+    fn get_chain_tips_request() -> RpcRequest {
+        RpcRequest {
+            jsonrpc: Some("2.0".into()),
+            method: "getchaintips".into(),
+            params: None,
+            id: json!(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn returns_only_the_active_tip_without_forks() {
+        let dir = test_datadir("getchaintips-active");
+        let regtest = RegtestChain::mine(&dir, BLOCKS, &script(7));
+        let rpc = rpc_server(&dir, &regtest, FakeNode::gone());
+
+        let tips = handle_json_rpc_request(get_chain_tips_request(), rpc)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tips,
+            json!([{
+                "height": BLOCKS,
+                "hash": regtest.tip().block_hash(),
+                "branchlen": 0,
+                "status": "active",
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn returns_a_shorter_fork_as_headers_only() {
+        let dir = test_datadir("getchaintips-fork");
+        let regtest = RegtestChain::mine(&dir, BLOCKS, &script(7));
+
+        // Three headers on top of the fork point, less work than the active chain
+        let mut prev = regtest.block_at(FORK_POINT).header;
+        for height in FORK_POINT + 1..=FORK_POINT + 3 {
+            let block = coinbase_only_block(&prev, height, &script(8));
+            regtest.chain.accept_header(block.header).unwrap();
+            prev = block.header;
+        }
+        let rpc = rpc_server(&dir, &regtest, FakeNode::gone());
+
+        let tips = handle_json_rpc_request(get_chain_tips_request(), rpc)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tips,
+            json!([
+                {
+                    "height": BLOCKS,
+                    "hash": regtest.tip().block_hash(),
+                    "branchlen": 0,
+                    "status": "active",
+                },
+                {
+                    "height": FORK_POINT + 3,
+                    "hash": prev.block_hash(),
+                    "branchlen": 3,
+                    "status": "headers-only",
+                },
+            ])
+        );
     }
 }

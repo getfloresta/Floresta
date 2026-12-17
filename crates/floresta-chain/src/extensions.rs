@@ -641,6 +641,7 @@ mod tests {
     use crate::BlockConsumer;
     use crate::BlockchainError;
     use crate::UtxoData;
+    use crate::pruned_utreexo::ChainTipInfo;
     use crate::pruned_utreexo::IBDState;
     use crate::test_utils::build_oversized_866_342;
     use crate::test_utils::build_tx;
@@ -814,7 +815,7 @@ mod tests {
             unimplemented!()
         }
 
-        fn get_chain_tips(&self) -> Result<Vec<BlockHash>, Self::Error> {
+        fn get_chain_tips(&self) -> Result<Vec<ChainTipInfo>, Self::Error> {
             unimplemented!()
         }
 
