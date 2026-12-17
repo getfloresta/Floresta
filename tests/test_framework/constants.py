@@ -29,17 +29,26 @@ WALLET_DESCRIPTOR_EXTERNAL = f"wpkh({WALLET_XPUB}/0/*)#7h6kdtnk"
 WALLET_XPUB_BIP_84 = "vpub5ZrpbMUWLCJ6MbpU1RzocWBddAQnk2XYry9JSXrtzxSqoicei28CzqUhiN2HJ8z2VjY6rsUNf4qxjym43ydhAFQJ7BDDcC2bK6et6x9hc4D"
 WALLET_ADDRESS = "bcrt1q427ze5mrzqupzyfmqsx9gxh7xav538yk2j4cft"
 
+# The default arguments for an `utreexod` acting as a server for our tests.
+UTREEXOD_DEFAULT_ARGS = [
+    f"--miningaddr={WALLET_ADDRESS}",
+    "--utreexoproofindex",
+    "--prune=0",
+]
+
 # JSON-RPC spec error code constants
 JSONRPC_ERRCODE_PARSE = -32700
 JSONRPC_ERRCODE_INVALID_REQUEST = -32600
 JSONRPC_ERRCODE_METHOD_NOT_FOUND = -32601
 JSONRPC_ERRCODE_INVALID_PARAMS = -32602
 JSONRPC_ERRCODE_INTERNAL = -32603
+JSONRPC_ERRCODE_NO_BLOCK_FILTERS = -32092
 
 # JSON-RPC error message constants
 JSONRPC_ERRMSG_MISSING_PARAMS = "Missing parameter"
 JSONRPC_ERRMSG_WRONG_PARAM_TYPE = "Invalid parameter type"
 JSONRPC_ERRMSG_METHOD_NOT_FOUND = "Method not found"
+JSONRPC_ERRMSG_NO_BLOCK_FILTERS = "Block filters not available"
 JSONRPC_ERRMSG_INVALID_VERSION = "The request contains a invalid jsonrpc version"
 JSONRPC_ERRMSG_MALFORMATED_PARAMS = (
     "A parameter is malformated, the parameter MUST be an array or an object"
