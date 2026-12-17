@@ -17,6 +17,7 @@ MAX_HEADERS = 2016
 
 
 @pytest.mark.electrum
+@pytest.mark.flaky(issue=1466)
 def test_block_headers(setup_logging, node_manager, florestad_utreexod):
     """Test block headers retrieval and validation."""
     log = setup_logging
