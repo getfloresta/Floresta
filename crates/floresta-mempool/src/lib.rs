@@ -23,6 +23,7 @@
 
 // cargo docs customization
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(not(test), deny(clippy::as_conversions))]
 #![doc(html_logo_url = "https://avatars.githubusercontent.com/u/249173822")]
 #![doc(
     html_favicon_url = "https://raw.githubusercontent.com/getfloresta/floresta-media/master/logo_png/Icon-Green(main).png"
