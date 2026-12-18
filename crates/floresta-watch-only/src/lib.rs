@@ -935,12 +935,16 @@ where
 #[cfg(test)]
 mod test {
     use core::str::FromStr;
+    use std::path::Path;
+    use std::path::PathBuf;
 
     use bitcoin::Address;
     use bitcoin::Amount;
+    use bitcoin::Network;
     use bitcoin::OutPoint;
     use bitcoin::ScriptBuf;
     use bitcoin::Transaction;
+    use bitcoin::TxIn;
     use bitcoin::TxOut;
     use bitcoin::Txid;
     use bitcoin::absolute::LockTime;
@@ -951,17 +955,18 @@ mod test {
     use bitcoin::hashes::hex::FromHex;
     use bitcoin::hashes::sha256;
     use bitcoin::transaction::Version;
+    use floresta_chain::BlockConsumer;
     use floresta_chain::pruned_utreexo::merkle::ConsensusMerkle;
     use floresta_common::get_spk_hash;
     use floresta_common::prelude::*;
     use floresta_domain::wallet::error::WatchOnlyError;
 
     use super::AddressCache;
+    use super::AddressCacheDatabase;
     use super::CachedTransaction;
+    use super::Stats;
     use super::memory_database::MemoryDatabase;
-    use crate::AddressCacheDatabase;
     use crate::DERIVATION_COUNT;
-    use crate::Stats;
     use crate::descriptor::derive_addresses_from_descriptor;
     use crate::kv_database::KvDatabase;
     use crate::merkle::MerkleProof;
@@ -987,6 +992,75 @@ mod test {
         (address, script_hash)
     }
 
+    /// The script hash of the address at `index` under `descriptor`, as recorded
+    /// in `derived_index` when the cache derives it
+    fn derived_address_hash(descriptor: &str, index: u32) -> sha256::Hash {
+        let script = derive_addresses_from_descriptor(descriptor, index, 1)
+            .unwrap()
+            .pop()
+            .unwrap();
+        get_spk_hash(&script)
+    }
+
+    /// A tpub and the descriptors it expands to, as in the descriptor test cases
+    const TEST_TPUB: &str = "tpubDC73PMTHeKDXnFwNFz8CLBy2VVx4D85WW2vbzwVLwCD9zkQ6Vj97muhLRTbKvmue1PyVQLwizvBW6v2SD1LnzbeuHnRsDYQZGE8urTZHMn5";
+    const TEST_TPUB_MAIN_DESCRIPTOR: &str = "pkh(tpubDC73PMTHeKDXnFwNFz8CLBy2VVx4D85WW2vbzwVLwCD9zkQ6Vj97muhLRTbKvmue1PyVQLwizvBW6v2SD1LnzbeuHnRsDYQZGE8urTZHMn5/0/*)#8zp7ryrl";
+    const TEST_TPUB_CHANGE_DESCRIPTOR: &str = "pkh(tpubDC73PMTHeKDXnFwNFz8CLBy2VVx4D85WW2vbzwVLwCD9zkQ6Vj97muhLRTbKvmue1PyVQLwizvBW6v2SD1LnzbeuHnRsDYQZGE8urTZHMn5/1/*)#kkyl73n8";
+
+    /// A unique datadir under the system temp dir, removed when dropped, even if the
+    /// test panics.
+    ///
+    /// Declare it before the value that opens a database in it: locals drop in reverse
+    /// order, so the database is closed before the directory is removed.
+    struct TestDatadir(PathBuf);
+
+    impl TestDatadir {
+        fn new() -> Self {
+            let name = format!("watch-only-{}.floresta", rand::random::<u32>());
+            Self(std::env::temp_dir().join(name))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDatadir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Builds a transaction spending `utxo` and paying `amount` back to `address`
+    fn build_spend(
+        utxo: OutPoint,
+        amount: u64,
+        address: &Address<NetworkChecked>,
+    ) -> bitcoin::Transaction {
+        bitcoin::Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: utxo,
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(amount),
+                script_pubkey: address.script_pubkey(),
+            }],
+        }
+    }
+
+    /// An address the test caches don't follow
+    fn get_untracked_address() -> (Address<NetworkChecked>, sha256::Hash) {
+        let address = Address::from_str("tb1q7e5q2y0mpvesst3jxhe45q0e2q9gdkfd6zxzqa")
+            .unwrap()
+            .assume_checked();
+        let script_hash = get_spk_hash(&address.script_pubkey());
+
+        (address, script_hash)
+    }
+
     #[test]
     fn test_create() {
         let _ = get_test_cache();
@@ -1009,27 +1083,34 @@ mod test {
         );
     }
 
-    #[test]
-    fn test_cache_transaction() {
-        // Signet transaction with id 6bb0665122c7dcecc6e6c45b6384ee2bdce148aea097896e6f3e9e08070353ea
-        // block hash 0000009298f9e75a91fa763c78b66d1555cb059d9ca9d45601eed2b95166a151.
-        let transaction = "020000000001017ca523c5e6df0c014e837279ab49be1676a9fe7571c3989aeba1e5d534f4054a0000000000fdffffff01d2410f00000000001600142b6a2924aa9b1b115d1ac3098b0ba0e6ed510f2a02473044022071b8583ba1f10531b68cb5bd269fb0e75714c20c5a8bce49d8a2307d27a082df022069a978dac00dd9d5761aa48c7acc881617fa4d2573476b11685596b17d437595012103b193d06bd0533d053f959b50e3132861527e5a7a49ad59c5e80a265ff6a77605eece0100";
-        let transaction = Vec::from_hex(transaction).unwrap();
-        let transaction = deserialize(&transaction).unwrap();
+    /// A signet transaction paying [`get_test_address`]'s address (txid [`PAYING_TXID`])
+    const PAYING_TX: &str = "020000000001017ca523c5e6df0c014e837279ab49be1676a9fe7571c3989aeba1e5d534f4054a0000000000fdffffff01d2410f00000000001600142b6a2924aa9b1b115d1ac3098b0ba0e6ed510f2a02473044022071b8583ba1f10531b68cb5bd269fb0e75714c20c5a8bce49d8a2307d27a082df022069a978dac00dd9d5761aa48c7acc881617fa4d2573476b11685596b17d437595012103b193d06bd0533d053f959b50e3132861527e5a7a49ad59c5e80a265ff6a77605eece0100";
 
-        let merkle_block = "0100000000000000ea530307089e3e6f6e8997a0ae48e1dc2bee84635bc4e6c6ecdcc7225166b06b010000000000000034086ef398efcdec47b37241221c8f4613e02bc31026cc74d07ddb3092e6d6e7";
-        let merkle_block = Vec::from_hex(merkle_block).unwrap();
-        let merkle_block = deserialize(&merkle_block).unwrap();
+    /// The txid of [`PAYING_TX`]
+    const PAYING_TXID: &str = "6bb0665122c7dcecc6e6c45b6384ee2bdce148aea097896e6f3e9e08070353ea";
 
+    /// The merkle proof of [`PAYING_TX`], in the block at height 118511
+    const PAYING_TX_MERKLE_PROOF: &str = "0100000000000000ea530307089e3e6f6e8997a0ae48e1dc2bee84635bc4e6c6ecdcc7225166b06b010000000000000034086ef398efcdec47b37241221c8f4613e02bc31026cc74d07ddb3092e6d6e7";
+
+    /// An unconfirmed transaction, spending some unrelated coin
+    const UNCONFIRMED_TX: &str = "01000000010b7e3ac7e68944dc7a7115362391c3b7975d60f4fbe4af0ca924a172bfe7a7d9000000006b483045022100e0ff6984e5c2e16df6f309b759b75e04adf6930593b6043cd9134f87efb7e07c02206544a9f265f6041f0e3e2bd11a95ea75a112d3dc05647a9b01eca0d352feeb380121024f9c3deb05e81a3ddb17dadcf283fb132894aa70ab127395a03a3e9d382f13a3ffffffff022c92ae00000000001976a914ca9755ffb8f0e5aeca43478d8620e1a35b3baada88acc0894601000000001976a914b62ad08a3ffc469e9c0df75d1ceca49a88345fc888ac00000000";
+
+    /// A cache holding [`PAYING_TX`] as a transaction confirmed at height 118511
+    fn get_test_cache_with_paying_tx() -> (
+        AddressCache<MemoryDatabase>,
+        sha256::Hash,
+        bitcoin::Transaction,
+    ) {
         let (_, script_hash) = get_test_address();
         let cache = get_test_cache();
+        let transaction: bitcoin::Transaction = deserialize_from_str(PAYING_TX);
 
         cache
             .cache_transaction(
                 &transaction,
                 118511,
                 transaction.output[0].value.to_sat(),
-                merkle_block,
+                deserialize_from_str(PAYING_TX_MERKLE_PROOF),
                 1,
                 0,
                 false,
@@ -1042,68 +1123,77 @@ mod test {
             get_spk_hash(&transaction.output[0].script_pubkey)
         );
 
+        (cache, script_hash, transaction)
+    }
+
+    /// A cache following [`get_test_address`]'s address, with [`BLOCK_SPEND`] processed
+    fn get_test_cache_with_block() -> (AddressCache<MemoryDatabase>, sha256::Hash) {
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        let block: bitcoin::Block = deserialize_from_str(BLOCK_SPEND);
+        cache.block_process(&block, 118511).unwrap();
+
+        (cache, script_hash)
+    }
+
+    #[test]
+    fn test_cache_transaction() {
+        let (cache, script_hash, transaction) = get_test_cache_with_paying_tx();
+
         let balance = cache.get_address_balance(&script_hash).unwrap();
         let history = cache.get_address_history(&script_hash).unwrap().unwrap();
         let cached_merkle_block = cache
             .get_merkle_proof(&transaction.compute_txid())
             .unwrap()
             .unwrap();
+
         assert_eq!(balance, Some(999890));
-        assert_eq!(
-            Ok(history[0].hash),
-            Txid::from_str("6bb0665122c7dcecc6e6c45b6384ee2bdce148aea097896e6f3e9e08070353ea")
-        );
-        let expected_hashes = Vec::from([String::from(
-            "e7d6e69230db7dd074cc2610c32be013468f1c224172b347eccdef98f36e0834",
-        )]);
-
+        assert_eq!(history[0].hash, Txid::from_str(PAYING_TXID).unwrap());
         assert_eq!(cached_merkle_block.pos, 1u64);
-        assert_eq!(cached_merkle_block.to_string_array(), expected_hashes);
-
-        // TESTS FOR SMALL, HELPER FUNCTIONS
-
-        // [get_position]
         assert_eq!(
-            cache
-                .get_position(&transaction.compute_txid())
-                .unwrap()
-                .unwrap(),
-            1
+            cached_merkle_block.to_string_array(),
+            Vec::from([String::from(
+                "e7d6e69230db7dd074cc2610c32be013468f1c224172b347eccdef98f36e0834"
+            )])
         );
 
-        // [get_height]
+        let txid = transaction.compute_txid();
+        assert_eq!(cache.get_position(&txid).unwrap(), Some(1));
+        assert_eq!(cache.get_height(&txid).unwrap(), Some(118511));
         assert_eq!(
-            cache
-                .get_height(&transaction.compute_txid())
-                .unwrap()
-                .unwrap(),
-            118511
+            cache.get_cached_transaction(&txid).unwrap(),
+            Some(bitcoin::consensus::encode::serialize_hex(&transaction))
         );
 
-        // [get_cached_transaction]
-        assert!(
-            cache
-                .get_cached_transaction(&transaction.compute_txid())
-                .unwrap()
-                .is_some()
-        );
+        // A transaction that was never cached resolves to nothing
+        let unknown = Txid::all_zeros();
+        assert_eq!(cache.get_position(&unknown).unwrap(), None);
+        assert_eq!(cache.get_height(&unknown).unwrap(), None);
+        assert_eq!(cache.get_cached_transaction(&unknown).unwrap(), None);
+    }
 
-        // [get_address_utxos]
-        let tx_out = transaction.output[0].clone();
+    #[test]
+    fn test_get_address_utxos() {
+        let (cache, script_hash, transaction) = get_test_cache_with_paying_tx();
         let outpoint = OutPoint {
             txid: transaction.compute_txid(),
             vout: 0,
         };
+
         assert_eq!(
             cache.get_address_utxos(&script_hash).unwrap().unwrap(),
-            vec![(tx_out, outpoint)]
+            vec![(transaction.output[0].clone(), outpoint)]
         );
+    }
 
-        // [find_unconfirmed] Caching am unconfirmed transaction
-        let transaction = "01000000010b7e3ac7e68944dc7a7115362391c3b7975d60f4fbe4af0ca924a172bfe7a7d9000000006b483045022100e0ff6984e5c2e16df6f309b759b75e04adf6930593b6043cd9134f87efb7e07c02206544a9f265f6041f0e3e2bd11a95ea75a112d3dc05647a9b01eca0d352feeb380121024f9c3deb05e81a3ddb17dadcf283fb132894aa70ab127395a03a3e9d382f13a3ffffffff022c92ae00000000001976a914ca9755ffb8f0e5aeca43478d8620e1a35b3baada88acc0894601000000001976a914b62ad08a3ffc469e9c0df75d1ceca49a88345fc888ac00000000";
-        let transaction = Vec::from_hex(transaction).unwrap();
-        let transaction = deserialize(&transaction).unwrap();
+    #[test]
+    fn test_find_unconfirmed() {
+        let (cache, _, _) = get_test_cache_with_paying_tx();
 
+        // Caching an unconfirmed transaction
+        let transaction: bitcoin::Transaction = deserialize_from_str(UNCONFIRMED_TX);
         cache
             .cache_transaction(
                 &transaction,
@@ -1125,49 +1215,61 @@ mod test {
 
     #[test]
     fn test_process_block() {
-        let (address, script_hash) = get_test_address();
-        let cache = get_test_cache();
-        cache.cache_address(address.script_pubkey()).unwrap();
-
-        let block = "000000203ea734fa2c8dee7d3194878c9eaf6e83a629f79b3076ec857793995e01010000eb99c679c0305a1ac0f5eb2a07a9f080616105e605b92b8c06129a2451899225ab5481633c4b011e0b26720102020000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff0403efce01feffffff026ef2052a01000000225120a1a1b1376d5165617a50a6d2f59abc984ead8a92df2b25f94b53dbc2151824730000000000000000776a24aa21a9ed1b4c48a7220572ff3ab3d2d1c9231854cb62542fbb1e0a4b21ebbbcde8d652bc4c4fecc7daa2490047304402204b37c41fce11918df010cea4151737868111575df07f7f2945d372e32a6d11dd02201658873a8228d7982df6bdbfff5d0cad1d6f07ee400e2179e8eaad8d115b7ed001000120000000000000000000000000000000000000000000000000000000000000000000000000020000000001017ca523c5e6df0c014e837279ab49be1676a9fe7571c3989aeba1e5d534f4054a0000000000fdffffff01d2410f00000000001600142b6a2924aa9b1b115d1ac3098b0ba0e6ed510f2a02473044022071b8583ba1f10531b68cb5bd269fb0e75714c20c5a8bce49d8a2307d27a082df022069a978dac00dd9d5761aa48c7acc881617fa4d2573476b11685596b17d437595012103b193d06bd0533d053f959b50e3132861527e5a7a49ad59c5e80a265ff6a77605eece0100";
-        let block = deserialize(&Vec::from_hex(block).unwrap()).unwrap();
-        cache.block_process(&block, 118511).unwrap();
+        let (cache, script_hash) = get_test_cache_with_block();
 
         let balance = cache.get_address_balance(&script_hash).unwrap();
         let history = cache.get_address_history(&script_hash).unwrap().unwrap();
-        let transaction_id =
-            Txid::from_str("6bb0665122c7dcecc6e6c45b6384ee2bdce148aea097896e6f3e9e08070353ea")
-                .unwrap();
+        let transaction_id = Txid::from_str(PAYING_TXID).unwrap();
         let cached_merkle_block = cache.get_merkle_proof(&transaction_id).unwrap().unwrap();
+
         assert_eq!(balance, Some(999890));
+        assert_eq!(history[0].hash, transaction_id);
+        assert_eq!(cached_merkle_block.pos, 1u64);
         assert_eq!(
-            history[0].hash,
-            Txid::from_str("6bb0665122c7dcecc6e6c45b6384ee2bdce148aea097896e6f3e9e08070353ea")
+            cached_merkle_block.to_string_array(),
+            Vec::from([String::from(
+                "e7d6e69230db7dd074cc2610c32be013468f1c224172b347eccdef98f36e0834"
+            )])
+        );
+    }
+
+    #[test]
+    fn test_bump_height() {
+        let (cache, _) = get_test_cache_with_block();
+
+        cache.bump_height(118511).unwrap();
+
+        assert_eq!(cache.get_cache_height().unwrap(), 118511);
+    }
+
+    #[test]
+    fn test_derive_addresses() {
+        let (cache, _) = get_test_cache_with_block();
+        cache.push_descriptor(DESC_A).unwrap();
+        assert!(
+            !cache
+                .is_address_cached(&get_spk_hash(&script_at(DESC_A, 100)))
                 .unwrap()
         );
-        let expected_hashes = Vec::from([String::from(
-            "e7d6e69230db7dd074cc2610c32be013468f1c224172b347eccdef98f36e0834",
-        )]);
 
-        assert_eq!(cached_merkle_block.pos, 1u64);
-        assert_eq!(cached_merkle_block.to_string_array(), expected_hashes);
-
-        // TESTS FOR SMALL HELPER FUNCTIONS
-
-        // [bump_height], [get_cache_height], [set_cache_height]
-        cache.bump_height(118511).unwrap();
-        assert_eq!(cache.get_cache_height().unwrap(), 118511);
-
-        // [is_cached], [push_descriptor]
-        let desc = "wsh(sortedmulti(1,[54ff5a12/48h/1h/0h/2h]tpubDDw6pwZA3hYxcSN32q7a5ynsKmWr4BbkBNHydHPKkM4BZwUfiK7tQ26h7USm8kA1E2FvCy7f7Er7QXKF8RNptATywydARtzgrxuPDwyYv4x/<0;1>/*,[bcf969c0/48h/1h/0h/2h]tpubDEFdgZdCPgQBTNtGj4h6AehK79Jm4LH54JrYBJjAtHMLEAth7LuY87awx9ZMiCURFzFWhxToRJK6xp39aqeJWrG5nuW3eBnXeMJcvDeDxfp/<0;1>/*))#fuw35j0q";
-        cache.push_descriptor(desc).unwrap();
-        assert!(cache.is_cached(desc).unwrap());
-
-        // [derive_addresses]
         cache.derive_addresses().unwrap();
-        assert_eq!(
-            cache.get_stats().unwrap().derivation_index,
-            2 * DERIVATION_COUNT
+
+        // The horizon moved a whole batch forward, and the addresses up to it exist
+        assert_eq!(derivation_index(&cache), 2 * DERIVATION_COUNT);
+        assert!(
+            cache
+                .is_address_cached(&get_spk_hash(&script_at(DESC_A, 100)))
+                .unwrap()
+        );
+        assert!(
+            cache
+                .is_address_cached(&get_spk_hash(&script_at(DESC_A, 199)))
+                .unwrap()
+        );
+        assert!(
+            !cache
+                .is_address_cached(&get_spk_hash(&script_at(DESC_A, 200)))
+                .unwrap()
         );
     }
 
@@ -1216,8 +1318,12 @@ mod test {
     #[test]
     fn test_push_descriptor_sets_derivation_index() {
         let cache = get_test_cache();
+        assert!(!cache.is_cached(DESC_A).unwrap());
+
         cache.push_descriptor(DESC_A).unwrap();
 
+        assert!(cache.is_cached(DESC_A).unwrap());
+        assert_eq!(cache.get_descriptors().unwrap(), vec![DESC_A]);
         assert_eq!(derivation_index(&cache), DERIVATION_COUNT);
         assert!(
             cache
@@ -1467,6 +1573,499 @@ mod test {
         assert_eq!(
             history,
             vec![(2, tx_a.compute_txid()), (5, tx_b.compute_txid())]
+        );
+    }
+
+    #[test]
+    fn test_is_address_cached() {
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+
+        assert!(!cache.is_address_cached(&script_hash).unwrap());
+
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        assert!(cache.is_address_cached(&script_hash).unwrap());
+    }
+
+    #[test]
+    fn test_get_cached_addresses() {
+        let (address, _) = get_test_address();
+        let cache = get_test_cache();
+
+        assert!(cache.get_cached_addresses().unwrap().is_empty());
+
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        assert_eq!(
+            cache.get_cached_addresses().unwrap(),
+            vec![address.script_pubkey()]
+        );
+    }
+
+    #[test]
+    fn test_get_utxo() {
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        // An outpoint we don't track at all
+        let unknown = OutPoint {
+            txid: Txid::all_zeros(),
+            vout: 0,
+        };
+        assert!(cache.get_utxo(&unknown).unwrap().is_none());
+
+        // An outpoint our index knows about, but whose transaction was never saved:
+        // we can't resolve its value, so it's reported as spent
+        cache
+            .inner
+            .write()
+            .unwrap()
+            .utxo_index
+            .insert(unknown, script_hash);
+        assert!(cache.get_utxo(&unknown).unwrap().is_none());
+
+        // An outpoint backing a transaction we cached resolves to its output
+        let transaction: bitcoin::Transaction = deserialize_from_str(PAYING_TX);
+        cache
+            .cache_transaction(
+                &transaction,
+                118511,
+                transaction.output[0].value.to_sat(),
+                MerkleProof::default(),
+                1,
+                0,
+                false,
+                script_hash,
+            )
+            .unwrap();
+
+        let utxo = OutPoint {
+            txid: transaction.compute_txid(),
+            vout: 0,
+        };
+        assert_eq!(
+            cache.get_utxo(&utxo).unwrap().unwrap().value.to_sat(),
+            999_890
+        );
+    }
+
+    #[test]
+    fn test_get_transaction() {
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        let transaction: bitcoin::Transaction = deserialize_from_str(PAYING_TX);
+        cache
+            .cache_transaction(
+                &transaction,
+                118511,
+                transaction.output[0].value.to_sat(),
+                MerkleProof::default(),
+                1,
+                0,
+                false,
+                script_hash,
+            )
+            .unwrap();
+
+        let cached = cache
+            .get_transaction(&Txid::from_str(PAYING_TXID).unwrap())
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(cached.height, 118511);
+        assert_eq!(cached.position, 1);
+        assert!(cache.get_transaction(&Txid::all_zeros()).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_push_xpub() {
+        let cache = get_test_cache();
+
+        cache.push_xpub(TEST_TPUB, Network::Testnet).unwrap();
+
+        assert_eq!(
+            cache.get_descriptors().unwrap(),
+            vec![TEST_TPUB_MAIN_DESCRIPTOR, TEST_TPUB_CHANGE_DESCRIPTOR]
+        );
+        assert!(cache.is_cached(TEST_TPUB_MAIN_DESCRIPTOR).unwrap());
+        assert!(cache.is_cached(TEST_TPUB_CHANGE_DESCRIPTOR).unwrap());
+        // both the external and the change descriptors derive a window of addresses
+        assert_eq!(
+            cache.n_cached_addresses().unwrap(),
+            2 * DERIVATION_COUNT as usize
+        );
+
+        // Pushing the same xpub a second time is rejected
+        let error = cache.push_xpub(TEST_TPUB, Network::Testnet).unwrap_err();
+        assert!(matches!(error, WatchOnlyError::DuplicateDescriptor { .. }));
+
+        // So is an xpub that doesn't belong to the network we're operating on
+        let error = cache.push_xpub(TEST_TPUB, Network::Bitcoin).unwrap_err();
+        assert!(matches!(error, WatchOnlyError::InvalidDescriptor(_)));
+    }
+
+    #[test]
+    fn test_maybe_derive_addresses() {
+        let cache = get_test_cache();
+
+        // A hash that isn't a derived address derives nothing
+        let (_, untracked_hash) = get_untracked_address();
+        cache.maybe_derive_addresses(&untracked_hash).unwrap();
+        assert_eq!(cache.n_cached_addresses().unwrap(), 0);
+
+        cache.push_descriptor(TEST_TPUB_MAIN_DESCRIPTOR).unwrap();
+        assert_eq!(
+            cache.n_cached_addresses().unwrap(),
+            DERIVATION_COUNT as usize
+        );
+
+        // A payment to the last derived address is within GAP_LIMIT of the horizon,
+        // so a new batch of addresses is derived
+        let hash = derived_address_hash(TEST_TPUB_MAIN_DESCRIPTOR, DERIVATION_COUNT - 1);
+        cache.maybe_derive_addresses(&hash).unwrap();
+
+        // The next window was derived, moving the horizon forward
+        assert_eq!(
+            cache.get_stats().unwrap().derivation_index,
+            2 * DERIVATION_COUNT
+        );
+        assert_eq!(
+            cache.n_cached_addresses().unwrap(),
+            2 * DERIVATION_COUNT as usize
+        );
+    }
+
+    #[test]
+    fn test_maybe_derive_addresses_gap_limit() {
+        let cache = get_test_cache();
+        cache.push_descriptor(TEST_TPUB_MAIN_DESCRIPTOR).unwrap();
+
+        // A payment to an early derived address is more than GAP_LIMIT behind the
+        // horizon, so no new addresses are derived
+        let early_hash = derived_address_hash(TEST_TPUB_MAIN_DESCRIPTOR, 0);
+        cache.maybe_derive_addresses(&early_hash).unwrap();
+        assert_eq!(
+            cache.get_stats().unwrap().derivation_index,
+            DERIVATION_COUNT
+        );
+
+        // A payment within GAP_LIMIT of the horizon derives a new window
+        let near_horizon_hash =
+            derived_address_hash(TEST_TPUB_MAIN_DESCRIPTOR, DERIVATION_COUNT - 1);
+        cache.maybe_derive_addresses(&near_horizon_hash).unwrap();
+        assert_eq!(
+            cache.get_stats().unwrap().derivation_index,
+            2 * DERIVATION_COUNT
+        );
+    }
+
+    #[test]
+    fn test_cache_mempool_transaction() {
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        // A confirmed transaction paying the tracked address, so it owns an utxo
+        let confirmed: bitcoin::Transaction = deserialize_from_str(PAYING_TX);
+        cache
+            .cache_transaction(
+                &confirmed,
+                118511,
+                confirmed.output[0].value.to_sat(),
+                MerkleProof::default(),
+                1,
+                0,
+                false,
+                script_hash,
+            )
+            .unwrap();
+
+        // An unconfirmed transaction spending that utxo and paying the address again
+        let utxo = OutPoint {
+            txid: confirmed.compute_txid(),
+            vout: 0,
+        };
+        let spend = build_spend(utxo, 1_000, &address);
+
+        let coins = cache.cache_mempool_transaction(&spend).unwrap();
+
+        // The spent utxo and the new payment are both reported back to the caller
+        assert_eq!(coins.len(), 2);
+        assert_eq!(coins[0].value.to_sat(), 999_890);
+        assert_eq!(coins[1].value.to_sat(), 1_000);
+
+        // Both the confirmed and the mempool transaction are in the address history
+        let history = cache.get_address_history(&script_hash).unwrap().unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(
+            history
+                .iter()
+                .any(|tx| tx.hash == spend.compute_txid() && tx.height == 0)
+        );
+
+        let unconfirmed = cache.find_unconfirmed().unwrap();
+        assert_eq!(unconfirmed.len(), 1);
+        assert_eq!(unconfirmed[0].compute_txid(), spend.compute_txid());
+
+        // Caching the same mempool transaction again doesn't duplicate its history entry
+        cache.cache_mempool_transaction(&spend).unwrap();
+        let history = cache.get_address_history(&script_hash).unwrap().unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|tx| tx.hash == spend.compute_txid())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_save_non_mempool_tx() {
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        let transaction: bitcoin::Transaction = deserialize_from_str(PAYING_TX);
+        let cached = CachedTransaction {
+            tx: transaction.clone(),
+            height: 118511,
+            merkle_block: None,
+            hash: transaction.compute_txid(),
+            position: 1,
+        };
+
+        // A transaction creating an utxo for the address
+        cache
+            .save_non_mempool_tx(
+                &transaction,
+                false,
+                transaction.output[0].value.to_sat(),
+                0,
+                script_hash,
+                cached,
+            )
+            .unwrap();
+        assert_eq!(
+            cache.get_address_balance(&script_hash).unwrap(),
+            Some(999_890)
+        );
+
+        // A transaction spending that utxo
+        let utxo = OutPoint {
+            txid: transaction.compute_txid(),
+            vout: 0,
+        };
+        let spend = build_spend(utxo, 999_000, &address);
+        let cached_spend = CachedTransaction {
+            tx: spend.clone(),
+            height: 118512,
+            merkle_block: None,
+            hash: spend.compute_txid(),
+            position: 0,
+        };
+
+        cache
+            .save_non_mempool_tx(&spend, true, 999_890, 0, script_hash, cached_spend)
+            .unwrap();
+
+        assert_eq!(cache.get_address_balance(&script_hash).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn test_wants_spent_utxos() {
+        let cache = get_test_cache();
+
+        assert!(!BlockConsumer::wants_spent_utxos(&cache));
+    }
+
+    #[test]
+    fn test_new_default() {
+        let datadir = TestDatadir::new();
+        let cache = AddressCache::new_default(datadir.path(), ConsensusMerkle).unwrap();
+
+        // A wallet that was just initialized follows no address yet
+        assert!(cache.get_descriptors().unwrap().is_empty());
+        assert_eq!(cache.n_cached_addresses().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_setup() {
+        let datadir = TestDatadir::new();
+        let cache = AddressCache::new_default(datadir.path(), ConsensusMerkle).unwrap();
+
+        cache.setup().unwrap();
+
+        // A wallet that was just initialized scans from the genesis block
+        assert_eq!(cache.get_cache_height().unwrap(), 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_corrupted_descriptor_list_panics_on_load() {
+        let datadir = TestDatadir::new();
+        // A descriptor list that can't be deserialized makes `get_descriptors` fail
+        let database = KvDatabase::with_corrupted_descriptor_list(datadir.path());
+
+        // A wallet whose descriptor list can't be read is unrecoverable, so loading
+        // it panics rather than silently resetting to the genesis block
+        let _cache = AddressCache::new(database, ConsensusMerkle);
+    }
+
+    #[test]
+    fn test_cache_mempool_transaction_untracked_coins() {
+        let (untracked, _) = get_untracked_address();
+        let cache = get_test_cache();
+
+        // A mempool transaction touching neither our addresses nor our utxos doesn't
+        // report any coin back
+        let unrelated = build_spend(
+            OutPoint {
+                txid: Txid::all_zeros(),
+                vout: 0,
+            },
+            1_000,
+            &untracked,
+        );
+
+        assert!(
+            cache
+                .cache_mempool_transaction(&unrelated)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_get_address_utxos_unknown_address() {
+        let cache = get_test_cache();
+        let unknown_hash = get_spk_hash(&ScriptBuf::new());
+
+        assert!(cache.get_address_utxos(&unknown_hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_get_address_history_unknown_address() {
+        let cache = get_test_cache();
+        let unknown_hash = get_spk_hash(&ScriptBuf::new());
+
+        assert!(cache.get_address_history(&unknown_hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_get_merkle_proof_unknown_transaction() {
+        let cache = get_test_cache();
+        let unknown_txid = Txid::from_byte_array([0x42; 32]);
+
+        assert!(cache.get_merkle_proof(&unknown_txid).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_get_address_utxos_skips_unresolvable_utxos() {
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        // The address claims an utxo whose transaction was never saved
+        let missing_tx = OutPoint {
+            txid: Txid::from_byte_array([0x11; 32]),
+            vout: 0,
+        };
+        cache
+            .inner
+            .write()
+            .unwrap()
+            .address_map
+            .get_mut(&script_hash)
+            .unwrap()
+            .utxos
+            .push(missing_tx);
+        assert!(cache.get_address_utxos(&script_hash).unwrap().is_none());
+
+        // An utxo pointing past the end of its transaction's outputs
+        let transaction: bitcoin::Transaction = deserialize_from_str(PAYING_TX);
+        cache
+            .cache_transaction(
+                &transaction,
+                118511,
+                transaction.output[0].value.to_sat(),
+                MerkleProof::default(),
+                1,
+                0,
+                false,
+                script_hash,
+            )
+            .unwrap();
+        {
+            let mut inner = cache.inner.write().unwrap();
+            let entry = inner.address_map.get_mut(&script_hash).unwrap();
+            entry.utxos.clear();
+            entry.utxos.push(OutPoint {
+                txid: transaction.compute_txid(),
+                vout: 5,
+            });
+        }
+
+        assert!(cache.get_address_utxos(&script_hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_save_non_mempool_tx_unknown_spent_utxo() {
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        // A confirmed transaction paying the address, so it owns one utxo
+        let transaction: bitcoin::Transaction = deserialize_from_str(PAYING_TX);
+        cache
+            .cache_transaction(
+                &transaction,
+                118511,
+                transaction.output[0].value.to_sat(),
+                MerkleProof::default(),
+                1,
+                0,
+                false,
+                script_hash,
+            )
+            .unwrap();
+
+        // A spend of an utxo this address never owned: the balance is debited, but no
+        // utxo is removed
+        let spend = build_spend(
+            OutPoint {
+                txid: Txid::all_zeros(),
+                vout: 0,
+            },
+            1_000,
+            &address,
+        );
+        let cached = CachedTransaction {
+            tx: spend.clone(),
+            height: 118512,
+            merkle_block: None,
+            hash: spend.compute_txid(),
+            position: 1,
+        };
+
+        cache
+            .save_non_mempool_tx(&spend, true, 1_000, 0, script_hash, cached)
+            .unwrap();
+
+        assert_eq!(
+            cache.get_address_balance(&script_hash).unwrap(),
+            Some(999_890 - 1_000)
+        );
+        assert_eq!(
+            cache
+                .get_address_utxos(&script_hash)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
         );
     }
 }
