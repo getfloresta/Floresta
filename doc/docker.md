@@ -46,7 +46,7 @@ docker exec -it Floresta floresta-cli --data-dir /data/.floresta getblockchainin
 writes there. If you passed `-n <network>` to the daemon, pass the same
 `--network <network>` to the CLI: every network other than mainnet keeps its
 cookie in a subdirectory and listens on its own port. See
-[RPC authentication](rpc/auth.md).
+[RPC authentication](rpc-auth.md).
 
 ## Monitoring
 
