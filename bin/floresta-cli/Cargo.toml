@@ -27,5 +27,8 @@ serde_json = { workspace = true }
 floresta-common = { workspace = true }
 floresta-rpc = { workspace = true, features = ["clap"] }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true
