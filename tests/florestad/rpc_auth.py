@@ -7,7 +7,8 @@ Covers the four configurations the daemon supports:
   - default cookie auth: anonymous request rejected, cookie request accepted
   - configured username/password: wrong password rejected
   - password without a username: accepted with an empty user, no cookie written
-  - multi-user `-rpcauth`: pre-hashed entry accepted with the matching plaintext
+  - multi-user `-rpcauth`: pre-hashed entry accepted with the matching plaintext,
+    alone or next to a configured username/password
 
 Plus the brute-force cap, which only an end-to-end test can measure: the Rust
 unit test can check that a slot is held, not that the check needs one.
@@ -176,6 +177,26 @@ class TestRpcAuth:
         assert isinstance(body.get("result"), int)
 
         _set_rpc_credentials(node, RPCAUTH_USER, RPCAUTH_PASSWORD)
+
+    def test_rpcauth_and_password_both_accepted(self, node_manager):
+        """`-rpcauth` entries add to `--rpc-user`/`--rpc-password`, not replace it."""
+        node = _start_florestad(
+            node_manager,
+            extra_args=[
+                "--rpc-user=bob",
+                "--rpc-password=correct-horse-battery",
+                f"--rpc-auth={RPCAUTH_ENTRY}",
+            ],
+            load_cookie=False,
+        )
+        _set_rpc_credentials(node, "bob", "correct-horse-battery")
+
+        for user, password in [
+            ("bob", "correct-horse-battery"),
+            (RPCAUTH_USER, RPCAUTH_PASSWORD),
+        ]:
+            resp = _post_rpc(node, auth=HTTPBasicAuth(user, password))
+            assert resp.status_code == 200, f"{user} should authenticate"
 
     def test_password_only_authenticates_with_an_empty_user(self, node_manager):
         """`--rpc-password` alone configures an empty username and writes no

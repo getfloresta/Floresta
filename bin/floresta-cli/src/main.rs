@@ -106,7 +106,10 @@ mod credentials {
 
     #[cfg(test)]
     mod tests {
+        use std::fs;
+
         use clap::Parser;
+        use tempfile::TempDir;
 
         use super::resolve;
         use crate::Cli;
@@ -183,6 +186,34 @@ mod credentials {
                     "expected the cookie path to be attempted for {args:?}, got: {err}"
                 );
             }
+        }
+
+        #[test]
+        fn reads_the_cookie_at_rpc_cookie_file() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("custom.cookie");
+            fs::write(&path, "__cookie__:secret").unwrap();
+            let flag = format!("--rpc-cookie-file={}", path.display());
+
+            let (user, pass) = resolve(&parse(&[&flag])).expect("the cookie is read");
+
+            assert_eq!(user, "__cookie__");
+            assert_eq!(pass, "secret");
+        }
+
+        #[test]
+        fn reads_the_cookie_under_the_network_subdir_of_data_dir() {
+            // florestad writes `<datadir>/signet/.cookie` on signet.
+            let dir = TempDir::new().unwrap();
+            fs::create_dir(dir.path().join("signet")).unwrap();
+            fs::write(dir.path().join("signet/.cookie"), "__cookie__:secret").unwrap();
+            let flag = format!("--data-dir={}", dir.path().display());
+
+            let (user, pass) =
+                resolve(&parse(&[&flag, "--network=signet"])).expect("the cookie is read");
+
+            assert_eq!(user, "__cookie__");
+            assert_eq!(pass, "secret");
         }
     }
 }
