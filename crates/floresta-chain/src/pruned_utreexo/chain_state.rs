@@ -71,6 +71,7 @@ use crate::extensions::HeaderExt;
 use crate::extensions::WorkExt;
 use crate::prelude::*;
 use crate::pruned_utreexo::IBDState;
+use crate::pruned_utreexo::consensus::MAX_FUTURE_BLOCK_TIME;
 use crate::pruned_utreexo::utxo_data::UtxoData;
 use crate::read_lock;
 use crate::write_lock;
@@ -155,6 +156,22 @@ pub struct ChainStateInner<PersistedState: ChainStore> {
 /// - Interfacing with other components and providing data about the current view of the chain.
 pub struct ChainState<PersistedState: ChainStore> {
     inner: RwLock<ChainStateInner<PersistedState>>,
+    /// Returns the current UNIX time in seconds, to reject headers too far in the future.
+    clock: fn() -> u32,
+}
+
+/// Reads the system clock as a UNIX timestamp in seconds, saturating at `u32::MAX`.
+///
+/// The default clock of a [`ChainState`], like Core's `NodeClock` without a mock time.
+#[cfg(feature = "std")]
+pub(crate) fn system_clock() -> u32 {
+    extern crate std;
+
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -223,19 +240,38 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         Ok(())
     }
 
+    /// Validates one non-genesis header.
+    ///
+    /// Core's [`AcceptBlockHeader`] handles duplicates, then validates a new header:
+    /// 1. calls [`CheckBlockHeader`], which calls [`CheckProofOfWork`],
+    /// 2. looks up and checks the parent,
+    /// 3. calls [`ContextualCheckBlockHeader`] for difficulty, time and version rules.
+    ///
+    /// Floresta's `accept_header` handles duplicates and storage, while this method performs the
+    /// corresponding validation, except where marked TODO.
+    ///
+    /// [`AcceptBlockHeader`]: https://github.com/bitcoin/bitcoin/blob/v31.0/src/validation.cpp#L4218-L4271
+    /// [`CheckBlockHeader`]: https://github.com/bitcoin/bitcoin/blob/v31.0/src/validation.cpp#L3860-L3867
+    /// [`CheckProofOfWork`]: https://github.com/bitcoin/bitcoin/blob/v31.0/src/pow.cpp#L140-L144
+    /// [`ContextualCheckBlockHeader`]: https://github.com/bitcoin/bitcoin/blob/v31.0/src/validation.cpp#L4112-L4153
     fn validate_header(&self, block_header: &BlockHeader) -> Result<BlockHash, BlockchainError> {
-        // As in Core, the header's own proof of work comes first: it is the cheap check, and the
-        // ones below read the chain.
+        // CheckBlockHeader: the header's own proof of work comes first, it is the cheap check and
+        // the ones below read the chain.
+        // TODO: Like Core's `DeriveTarget`, reject overflowing or above-limit targets here. Today
+        // the exact-bits check below catches them, after reading the parent.
         let block_hash = block_header
             .validate_pow(block_header.target())
             .map_err(|_| BlockValidationErrors::NotEnoughPow)?;
 
+        // AcceptBlockHeader: resolve the parent.
         let prev_block = self.get_disk_block_header(&block_header.prev_blockhash)?;
         let height = prev_block
             .height()
             .ok_or(BlockValidationErrors::BlockExtendsAnOrphanChain)?
             + 1;
 
+        // ContextualCheckBlockHeader: bits, time-too-old, BIP94, time-too-new, version.
+        //
         // Like Core's `bad-diffbits`, the compact bits must match exactly: a harder target
         // than the required one is invalid too.
         let expected_target = self.get_next_required_work(&prev_block, height, block_header)?;
@@ -243,7 +279,18 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
             Err(BlockValidationErrors::BadDiffBits)?;
         }
 
+        let previous_mtp = self.median_time_past(*prev_block)?;
+        if block_header.time <= previous_mtp {
+            Err(BlockValidationErrors::TimeTooOld)?;
+        }
+
         self.check_bip94_block(block_header, height)?;
+
+        let current_time = (self.clock)();
+        if u64::from(block_header.time) > u64::from(current_time) + u64::from(MAX_FUTURE_BLOCK_TIME)
+        {
+            Err(BlockValidationErrors::TimeTooNew(block_header.block_hash()))?;
+        }
 
         // Like Core's `bad-version`: old versions are rejected once their BIP activates
         let min_version =
@@ -665,7 +712,12 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         }
     }
 
-    fn new(mut chainstore: PersistedState, network: Network, assume_valid: AssumeValidArg) -> Self {
+    fn new(
+        mut chainstore: PersistedState,
+        network: Network,
+        assume_valid: AssumeValidArg,
+        clock: fn() -> u32,
+    ) -> Self {
         let parameters = network.into();
         let genesis = genesis_block(&parameters);
 
@@ -695,6 +747,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
                 consensus: Consensus { parameters },
                 assume_valid,
             }),
+            clock,
         }
     }
 
@@ -832,6 +885,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         mut chainstore: PersistedState,
         network: Network,
         assume_valid: AssumeValidArg,
+        clock: fn() -> u32,
     ) -> Result<Self, BlockchainError> {
         let best_block = chainstore
             .load_height()?
@@ -867,6 +921,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
 
         let chainstate = Self {
             inner: RwLock::new(inner),
+            clock,
         };
 
         // Check the integrity of our chain
@@ -880,18 +935,38 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
     /// has data, the state is loaded from it. Otherwise, the chain is initialized from the
     /// genesis block for the given network.
     ///
+    /// Headers are checked against the system clock; see [`Self::open_with_clock`].
+    ///
     /// # Errors
     ///
     /// Returns an error if the store cannot be read or if the persisted state is corrupted.
+    #[cfg(feature = "std")]
     pub fn open(
         chainstore: PersistedState,
         network: Network,
         assume_valid: AssumeValidArg,
     ) -> Result<Self, BlockchainError> {
+        Self::open_with_clock(chainstore, network, assume_valid, system_clock)
+    }
+
+    /// Like [`Self::open`], with the clock that returns the current UNIX time in seconds, used
+    /// to reject headers more than two hours in the future.
+    ///
+    /// Without the `std` feature this is how to open a [`ChainState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store cannot be read or if the persisted state is corrupted.
+    pub fn open_with_clock(
+        chainstore: PersistedState,
+        network: Network,
+        assume_valid: AssumeValidArg,
+        clock: fn() -> u32,
+    ) -> Result<Self, BlockchainError> {
         if chainstore.load_height()?.is_some() {
-            return Self::load_chain_state(chainstore, network, assume_valid);
+            return Self::load_chain_state(chainstore, network, assume_valid, clock);
         }
-        Ok(Self::new(chainstore, network, assume_valid))
+        Ok(Self::new(chainstore, network, assume_valid, clock))
     }
 
     /// Checks whether our database got a file-level corruption, and if so, reindex.
@@ -1693,7 +1768,10 @@ impl<T: ChainStore> TryFrom<ChainStateBuilder<T>> for ChainState<T> {
         };
 
         let inner = RwLock::new(inner);
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            clock: builder.clock()?,
+        })
     }
 }
 
@@ -1719,6 +1797,7 @@ mod test {
     use std::fs::File;
     use std::io::Cursor;
     use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
     use std::thread;
     use std::vec::Vec;
@@ -1753,9 +1832,11 @@ mod test {
     use rustreexo::proof::Proof;
     use rustreexo::stump::Stump;
 
+    use super::BlockchainBuilderError;
     use super::BlockchainInterface;
     use super::ChainParams;
     use super::ChainState;
+    use super::ChainStateBuilder;
     use super::DiskBlockHeader;
     use super::UpdatableChainstate;
     use crate::AssumeValidArg;
@@ -1770,6 +1851,7 @@ mod test {
     use crate::proof_util::process_proof;
     use crate::pruned_utreexo::IBDState;
     use crate::pruned_utreexo::consensus::Consensus;
+    use crate::pruned_utreexo::consensus::MAX_FUTURE_BLOCK_TIME;
     use crate::pruned_utreexo::error::BlockValidationErrors;
     use crate::pruned_utreexo::utxo_data::UtxoData;
     use crate::txin;
@@ -1778,11 +1860,7 @@ mod test {
     const DEFAULT_TEST_CHAINSTORE_SIZE: usize = 32_768;
     const TEST_FORK_FILE_SIZE: usize = 10_000;
     const EASIEST_REGTEST_TARGET_BITS: u32 = 0x207f_ffff;
-    fn setup_test_chain(
-        network: Network,
-        assume_valid_arg: AssumeValidArg,
-        header_capacity: Option<usize>,
-    ) -> ChainState<FlatChainStore> {
+    fn test_chainstore(header_capacity: Option<usize>) -> FlatChainStore {
         let test_id = rand::random::<u64>();
         let capacity = header_capacity.unwrap_or(DEFAULT_TEST_CHAINSTORE_SIZE);
         let config = FlatChainStoreConfig {
@@ -1794,7 +1872,15 @@ mod test {
             path: format!("./tmp-db/{test_id}/").into(),
         };
 
-        let chainstore = FlatChainStore::new(config).unwrap();
+        FlatChainStore::new(config).unwrap()
+    }
+
+    fn setup_test_chain(
+        network: Network,
+        assume_valid_arg: AssumeValidArg,
+        header_capacity: Option<usize>,
+    ) -> ChainState<FlatChainStore> {
+        let chainstore = test_chainstore(header_capacity);
         ChainState::open(chainstore, network, assume_valid_arg).unwrap()
     }
 
@@ -2706,6 +2792,143 @@ mod test {
         );
     }
 
+    /// Grinds the header's nonce until its PoW is valid for its own target.
+    ///
+    /// This is fast because [`EASIEST_REGTEST_TARGET_BITS`] accepts about half of all
+    /// hashes, so on average we only need two attempts.
+    fn grind_pow(mut header: BlockHeader) -> BlockHeader {
+        while header.validate_pow(header.target()).is_err() {
+            header.nonce += 1;
+        }
+        header
+    }
+
+    /// Extends the chain tip with 11 headers of increasing time via `accept_header`,
+    /// returning the times and the tip hash.
+    fn accept_mtp_headers(chain: &ChainState<FlatChainStore>) -> (Vec<u32>, BlockHash) {
+        let genesis = genesis_block(Network::Regtest);
+        let mut prev_hash = genesis.block_hash();
+        let mut times = Vec::with_capacity(11);
+
+        for i in 1..=11u32 {
+            let time = genesis.header.time + i * 600;
+            let header = grind_pow(BlockHeader {
+                version: HeaderVersion::TWO,
+                prev_blockhash: prev_hash,
+                merkle_root: genesis.header.merkle_root,
+                time,
+                bits: CompactTarget::from_consensus(EASIEST_REGTEST_TARGET_BITS),
+                nonce: 0,
+            });
+
+            chain.accept_header(header).unwrap();
+            prev_hash = header.block_hash();
+            times.push(time);
+        }
+
+        (times, prev_hash)
+    }
+
+    #[test]
+    fn accept_header_rejects_time_at_or_below_mtp() {
+        // The chain's clock, moved by the steps below
+        static NOW: AtomicU32 = AtomicU32::new(u32::MAX);
+
+        let mut chain = setup_test_chain(Network::Regtest, AssumeValidArg::Disabled, None);
+        chain.clock = || NOW.load(Ordering::Relaxed);
+        let (times, tip_hash) = accept_mtp_headers(&chain);
+        let mtp = median_time(times);
+
+        let candidate = |time| {
+            grind_pow(BlockHeader {
+                version: HeaderVersion::TWO,
+                prev_blockhash: tip_hash,
+                merkle_root: genesis_block(Network::Regtest).header.merkle_root,
+                time,
+                bits: CompactTarget::from_consensus(EASIEST_REGTEST_TARGET_BITS),
+                nonce: 0,
+            })
+        };
+
+        // A timestamp equal to the previous MTP is too old, one second later is valid
+        assert!(matches!(
+            chain.accept_header(candidate(mtp)),
+            Err(BlockchainError::BlockValidation(
+                BlockValidationErrors::TimeTooOld
+            ))
+        ));
+
+        // The same valid header is too new for a clock more than two hours behind it
+        let valid = candidate(mtp + 1);
+        NOW.store(valid.time - MAX_FUTURE_BLOCK_TIME - 1, Ordering::Relaxed);
+        assert!(matches!(
+            chain.accept_header(valid),
+            Err(BlockchainError::BlockValidation(
+                BlockValidationErrors::TimeTooNew(hash)
+            )) if hash == valid.block_hash()
+        ));
+
+        // Exactly two hours behind is still acceptable
+        NOW.store(valid.time - MAX_FUTURE_BLOCK_TIME, Ordering::Relaxed);
+        assert_ok!(chain.accept_header(valid));
+    }
+
+    #[test]
+    fn accept_header_saturates_current_time() {
+        // An extreme current time must saturate the future-time bound, not overflow
+        let mut chain = setup_test_chain(Network::Regtest, AssumeValidArg::Disabled, None);
+        chain.clock = || u32::MAX;
+        let genesis = genesis_block(Network::Regtest);
+
+        let header = grind_pow(BlockHeader {
+            version: HeaderVersion::TWO,
+            prev_blockhash: genesis.block_hash(),
+            merkle_root: genesis.header.merkle_root,
+            time: genesis.header.time + 600,
+            bits: CompactTarget::from_consensus(EASIEST_REGTEST_TARGET_BITS),
+            nonce: 0,
+        });
+
+        assert_ok!(chain.accept_header(header));
+    }
+
+    #[test]
+    fn builder_sets_the_clock() {
+        let genesis = genesis_block(Network::Regtest);
+        let header = grind_pow(BlockHeader {
+            version: HeaderVersion::TWO,
+            prev_blockhash: genesis.block_hash(),
+            merkle_root: genesis.header.merkle_root,
+            time: genesis.header.time + 600,
+            bits: CompactTarget::from_consensus(EASIEST_REGTEST_TARGET_BITS),
+            nonce: 0,
+        });
+        let builder = || {
+            ChainStateBuilder::new()
+                .with_chainstore(test_chainstore(None))
+                .with_chain_params(ChainParams::from(Network::Regtest))
+                .with_tip((genesis.block_hash(), 0), genesis.header)
+        };
+
+        // A clock at the epoch puts any regtest header more than two hours ahead
+        let chain = builder().with_clock(|| 0).build().unwrap();
+        assert!(matches!(
+            chain.accept_header(header),
+            Err(BlockchainError::BlockValidation(
+                BlockValidationErrors::TimeTooNew(hash)
+            )) if hash == header.block_hash()
+        ));
+
+        // Without one, the builder falls back to the system clock
+        let chain = builder().build().unwrap();
+        assert_ok!(chain.accept_header(header));
+
+        assert_eq!(
+            BlockchainBuilderError::MissingClock.to_string(),
+            "Missing clock"
+        );
+    }
+
     #[test]
     fn accept_mainnet_headers() {
         // Accepts the first 10,237 mainnet headers
@@ -3119,7 +3342,12 @@ mod test {
             })
             .unwrap();
 
-        let chainstate = ChainState::new(chainstore, Network::Bitcoin, AssumeValidArg::Disabled);
+        let chainstate = ChainState::new(
+            chainstore,
+            Network::Bitcoin,
+            AssumeValidArg::Disabled,
+            super::system_clock,
+        );
         let header = headers[headers.len() - 1];
         let fork = headers[headers.len() / 2];
 
