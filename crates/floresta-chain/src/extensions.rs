@@ -9,6 +9,7 @@ use bitcoin::Block;
 use bitcoin::BlockHash;
 use bitcoin::Network;
 use bitcoin::OutPoint;
+use bitcoin::FeeRate;
 use bitcoin::Transaction;
 use bitcoin::Txid;
 use bitcoin::Weight;
@@ -32,8 +33,12 @@ use crate::BlockchainInterface;
 use crate::ChainParams;
 use crate::pruned_utreexo::consensus::Consensus;
 use crate::pruned_utreexo::sigops::SigopExt;
+use crate::pruned_utreexo::consensus::BlockTxStats;
 
 const MEDIAN_TIME_PAST_BLOCK_COUNT: usize = 11;
+
+// Scale factor: sat/kwu = sat * 1000 / total_weight
+const WEIGHT_UNITS_PER_KILO: u64 = 1000;
 
 pub trait Bip30UnspendableExt {
     /// Returns true if the coinbase output in this block is BIP-30 unspendable.
@@ -143,6 +148,22 @@ pub enum BlockExtError {
     BadWitnessCommitment,
     BlockTooBig,
     TooManySigops,
+}
+
+impl BlockTxStats {
+    /// Average fee rate of this block in FeeRate (sat/kwu)
+    pub fn avg_fee_rate(&self) -> Option<FeeRate> {
+        if self.total_weight == 0 {
+            return None;
+        }
+
+        let kwu = self
+            .total_fees
+            .to_sat() // total sat
+            .saturating_mul(WEIGHT_UNITS_PER_KILO) // sat/kwu = sat * 1000 / weight
+            / self.total_weight;
+        Some(FeeRate::from_sat_per_kwu(kwu))
+    }
 }
 
 /// Provides additional methods for working with [`Header`] objects,
@@ -614,6 +635,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
+    use bitcoin::Amount;
     use bitcoin::Block;
     use bitcoin::BlockHash;
     use bitcoin::Network;
@@ -1614,5 +1636,21 @@ mod tests {
 
         assert_eq!(block_sigop_cost(&block), 0);
         assert!(block.check_block_structure().is_ok());
+    }
+
+    #[test]
+    fn test_block_tx_stats_avg_fee_rate() {
+        let stats = BlockTxStats {
+            total_fees: Amount::from_sat(20),
+            total_weight: 1000,
+        };
+        assert_eq!(stats.avg_fee_rate(), Some(FeeRate::from_sat_per_kwu(20)));
+
+        // Coinbase-only block has no fee signal; it is skipped from estimation.
+        let empty = BlockTxStats {
+            total_fees: Amount::from_sat(20),
+            total_weight: 0,
+        };
+        assert_eq!(empty.avg_fee_rate(), None);
     }
 }
