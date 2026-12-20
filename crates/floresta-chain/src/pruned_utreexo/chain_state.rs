@@ -71,6 +71,7 @@ use crate::extensions::HeaderExt;
 use crate::extensions::WorkExt;
 use crate::prelude::*;
 use crate::pruned_utreexo::IBDState;
+use crate::pruned_utreexo::consensus::MAX_FUTURE_BLOCK_TIME;
 use crate::pruned_utreexo::utxo_data::UtxoData;
 use crate::read_lock;
 use crate::write_lock;
@@ -155,6 +156,22 @@ pub struct ChainStateInner<PersistedState: ChainStore> {
 /// - Interfacing with other components and providing data about the current view of the chain.
 pub struct ChainState<PersistedState: ChainStore> {
     inner: RwLock<ChainStateInner<PersistedState>>,
+    /// Returns the current UNIX time in seconds, to reject headers too far in the future.
+    clock: fn() -> u32,
+}
+
+/// Reads the system clock as a UNIX timestamp in seconds, saturating at `u32::MAX`.
+///
+/// The default clock of a [`ChainState`], like Core's `NodeClock` without a mock time.
+#[cfg(feature = "std")]
+pub(crate) fn system_clock() -> u32 {
+    extern crate std;
+
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -223,19 +240,38 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         Ok(())
     }
 
+    /// Validates one non-genesis header.
+    ///
+    /// Core's [`AcceptBlockHeader`] handles duplicates, then validates a new header:
+    /// 1. calls [`CheckBlockHeader`], which calls [`CheckProofOfWork`],
+    /// 2. looks up and checks the parent,
+    /// 3. calls [`ContextualCheckBlockHeader`] for difficulty, time and version rules.
+    ///
+    /// Floresta's `accept_header` handles duplicates and storage, while this method performs the
+    /// corresponding validation, except where marked TODO.
+    ///
+    /// [`AcceptBlockHeader`]: https://github.com/bitcoin/bitcoin/blob/v31.0/src/validation.cpp#L4218-L4271
+    /// [`CheckBlockHeader`]: https://github.com/bitcoin/bitcoin/blob/v31.0/src/validation.cpp#L3860-L3867
+    /// [`CheckProofOfWork`]: https://github.com/bitcoin/bitcoin/blob/v31.0/src/pow.cpp#L140-L144
+    /// [`ContextualCheckBlockHeader`]: https://github.com/bitcoin/bitcoin/blob/v31.0/src/validation.cpp#L4112-L4153
     fn validate_header(&self, block_header: &BlockHeader) -> Result<BlockHash, BlockchainError> {
-        // As in Core, the header's own proof of work comes first: it is the cheap check, and the
-        // ones below read the chain.
+        // CheckBlockHeader: the header's own proof of work comes first, it is the cheap check and
+        // the ones below read the chain.
+        // TODO: Like Core's `DeriveTarget`, reject overflowing or above-limit targets here. Today
+        // the exact-bits check below catches them, after reading the parent.
         let block_hash = block_header
             .validate_pow(block_header.target())
             .map_err(|_| BlockValidationErrors::NotEnoughPow)?;
 
+        // AcceptBlockHeader: resolve the parent.
         let prev_block = self.get_disk_block_header(&block_header.prev_blockhash)?;
         let height = prev_block
             .height()
             .ok_or(BlockValidationErrors::BlockExtendsAnOrphanChain)?
             + 1;
 
+        // ContextualCheckBlockHeader: bits, time-too-old, BIP94, time-too-new, version.
+        //
         // Like Core's `bad-diffbits`, the compact bits must match exactly: a harder target
         // than the required one is invalid too.
         let expected_target = self.get_next_required_work(&prev_block, height, block_header)?;
@@ -243,7 +279,18 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
             Err(BlockValidationErrors::BadDiffBits)?;
         }
 
+        let previous_mtp = self.median_time_past(*prev_block)?;
+        if block_header.time <= previous_mtp {
+            Err(BlockValidationErrors::TimeTooOld)?;
+        }
+
         self.check_bip94_block(block_header, height)?;
+
+        let current_time = (self.clock)();
+        if u64::from(block_header.time) > u64::from(current_time) + u64::from(MAX_FUTURE_BLOCK_TIME)
+        {
+            Err(BlockValidationErrors::TimeTooNew(block_header.block_hash()))?;
+        }
 
         // Like Core's `bad-version`: old versions are rejected once their BIP activates
         let min_version =
@@ -665,7 +712,12 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         }
     }
 
-    fn new(mut chainstore: PersistedState, network: Network, assume_valid: AssumeValidArg) -> Self {
+    fn new(
+        mut chainstore: PersistedState,
+        network: Network,
+        assume_valid: AssumeValidArg,
+        clock: fn() -> u32,
+    ) -> Self {
         let parameters = network.into();
         let genesis = genesis_block(&parameters);
 
@@ -695,6 +747,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
                 consensus: Consensus { parameters },
                 assume_valid,
             }),
+            clock,
         }
     }
 
@@ -832,6 +885,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         mut chainstore: PersistedState,
         network: Network,
         assume_valid: AssumeValidArg,
+        clock: fn() -> u32,
     ) -> Result<Self, BlockchainError> {
         let best_block = chainstore
             .load_height()?
@@ -867,6 +921,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
 
         let chainstate = Self {
             inner: RwLock::new(inner),
+            clock,
         };
 
         // Check the integrity of our chain
@@ -880,18 +935,38 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
     /// has data, the state is loaded from it. Otherwise, the chain is initialized from the
     /// genesis block for the given network.
     ///
+    /// Headers are checked against the system clock; see [`Self::open_with_clock`].
+    ///
     /// # Errors
     ///
     /// Returns an error if the store cannot be read or if the persisted state is corrupted.
+    #[cfg(feature = "std")]
     pub fn open(
         chainstore: PersistedState,
         network: Network,
         assume_valid: AssumeValidArg,
     ) -> Result<Self, BlockchainError> {
+        Self::open_with_clock(chainstore, network, assume_valid, system_clock)
+    }
+
+    /// Like [`Self::open`], with the clock that returns the current UNIX time in seconds, used
+    /// to reject headers more than two hours in the future.
+    ///
+    /// Without the `std` feature this is how to open a [`ChainState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store cannot be read or if the persisted state is corrupted.
+    pub fn open_with_clock(
+        chainstore: PersistedState,
+        network: Network,
+        assume_valid: AssumeValidArg,
+        clock: fn() -> u32,
+    ) -> Result<Self, BlockchainError> {
         if chainstore.load_height()?.is_some() {
-            return Self::load_chain_state(chainstore, network, assume_valid);
+            return Self::load_chain_state(chainstore, network, assume_valid, clock);
         }
-        Ok(Self::new(chainstore, network, assume_valid))
+        Ok(Self::new(chainstore, network, assume_valid, clock))
     }
 
     /// Checks whether our database got a file-level corruption, and if so, reindex.
@@ -1693,7 +1768,10 @@ impl<T: ChainStore> TryFrom<ChainStateBuilder<T>> for ChainState<T> {
         };
 
         let inner = RwLock::new(inner);
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            clock: builder.clock()?,
+        })
     }
 }
 
@@ -3119,7 +3197,12 @@ mod test {
             })
             .unwrap();
 
-        let chainstate = ChainState::new(chainstore, Network::Bitcoin, AssumeValidArg::Disabled);
+        let chainstate = ChainState::new(
+            chainstore,
+            Network::Bitcoin,
+            AssumeValidArg::Disabled,
+            super::system_clock,
+        );
         let header = headers[headers.len() - 1];
         let fork = headers[headers.len() / 2];
 

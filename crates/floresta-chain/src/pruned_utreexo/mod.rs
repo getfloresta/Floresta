@@ -224,7 +224,7 @@ pub trait UpdatableChainstate {
     /// makes some basic checks on a header and saves it on disk. We only accept a block as
     /// valid after calling connect_block.
     ///
-    /// This function returns whether this block is on our best-known chain, or in a fork
+    /// Headers timestamped more than two hours ahead of the chain's clock are rejected.
     fn accept_header(&self, header: BlockHeader) -> Result<(), BlockchainError>;
     /// Not used for now, but in a future blockchain with mempool, we can process transactions
     /// that are not in a block yet.
