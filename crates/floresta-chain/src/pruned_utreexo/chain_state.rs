@@ -1797,6 +1797,7 @@ mod test {
     use std::fs::File;
     use std::io::Cursor;
     use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
     use std::thread;
     use std::vec::Vec;
@@ -1834,6 +1835,7 @@ mod test {
     use super::BlockchainInterface;
     use super::ChainParams;
     use super::ChainState;
+    use super::ChainStateBuilder;
     use super::DiskBlockHeader;
     use super::UpdatableChainstate;
     use crate::AssumeValidArg;
@@ -1856,11 +1858,7 @@ mod test {
     const DEFAULT_TEST_CHAINSTORE_SIZE: usize = 32_768;
     const TEST_FORK_FILE_SIZE: usize = 10_000;
     const EASIEST_REGTEST_TARGET_BITS: u32 = 0x207f_ffff;
-    fn setup_test_chain(
-        network: Network,
-        assume_valid_arg: AssumeValidArg,
-        header_capacity: Option<usize>,
-    ) -> ChainState<FlatChainStore> {
+    fn test_chainstore(header_capacity: Option<usize>) -> FlatChainStore {
         let test_id = rand::random::<u64>();
         let capacity = header_capacity.unwrap_or(DEFAULT_TEST_CHAINSTORE_SIZE);
         let config = FlatChainStoreConfig {
@@ -1872,7 +1870,15 @@ mod test {
             path: format!("./tmp-db/{test_id}/").into(),
         };
 
-        let chainstore = FlatChainStore::new(config).unwrap();
+        FlatChainStore::new(config).unwrap()
+    }
+
+    fn setup_test_chain(
+        network: Network,
+        assume_valid_arg: AssumeValidArg,
+        header_capacity: Option<usize>,
+    ) -> ChainState<FlatChainStore> {
+        let chainstore = test_chainstore(header_capacity);
         ChainState::open(chainstore, network, assume_valid_arg).unwrap()
     }
 
@@ -2680,11 +2686,16 @@ mod test {
 
     /// A regtest child of `parent` with the given version and a valid proof of work.
     fn mined_regtest_child_of(parent: &BlockHeader, version: i32) -> BlockHeader {
+        mined_regtest_child_at(parent, version, parent.time + 600)
+    }
+
+    /// Like [`mined_regtest_child_of`], with the given timestamp.
+    fn mined_regtest_child_at(parent: &BlockHeader, version: i32, time: u32) -> BlockHeader {
         let mut header = BlockHeader {
             version: HeaderVersion::from_consensus(version),
             prev_blockhash: parent.block_hash(),
             merkle_root: parent.merkle_root,
-            time: parent.time + 600,
+            time,
             bits: CompactTarget::from_consensus(EASIEST_REGTEST_TARGET_BITS),
             nonce: 0,
         };
@@ -2782,6 +2793,90 @@ mod test {
             chain.get_ancestor_at_height(&headers[5], 5, 3).unwrap(),
             headers[3]
         );
+    }
+
+    /// Extends the chain tip with 11 headers of increasing time via `accept_header`,
+    /// returning the times and the tip.
+    fn accept_mtp_headers(chain: &ChainState<FlatChainStore>) -> (Vec<u32>, BlockHeader) {
+        let mut tip = genesis_block(Network::Regtest).header;
+        let mut times = Vec::with_capacity(11);
+
+        for _ in 0..11 {
+            tip = mined_regtest_child_of(&tip, 2);
+            chain.accept_header(tip).unwrap();
+            times.push(tip.time);
+        }
+
+        (times, tip)
+    }
+
+    #[test]
+    fn accept_header_rejects_time_at_or_below_mtp() {
+        // The chain's clock, moved by the steps below
+        static NOW: AtomicU32 = AtomicU32::new(u32::MAX);
+
+        let mut chain = setup_test_chain(Network::Regtest, AssumeValidArg::Disabled, None);
+        chain.clock = || NOW.load(Ordering::Relaxed);
+        let (times, tip) = accept_mtp_headers(&chain);
+        let mtp = median_time(times);
+        let candidate = |time| mined_regtest_child_at(&tip, 2, time);
+
+        // A timestamp equal to the previous MTP is too old, one second later is valid
+        assert!(matches!(
+            chain.accept_header(candidate(mtp)),
+            Err(BlockchainError::BlockValidation(
+                BlockValidationErrors::TimeTooOld
+            ))
+        ));
+
+        // The same valid header is too new for a clock more than two hours (7200 s) behind it
+        let valid = candidate(mtp + 1);
+        NOW.store(valid.time - 7200 - 1, Ordering::Relaxed);
+        assert!(matches!(
+            chain.accept_header(valid),
+            Err(BlockchainError::BlockValidation(
+                BlockValidationErrors::TimeTooNew(hash)
+            )) if hash == valid.block_hash()
+        ));
+
+        // Exactly two hours behind is still acceptable
+        NOW.store(valid.time - 7200, Ordering::Relaxed);
+        assert_ok!(chain.accept_header(valid));
+    }
+
+    #[test]
+    fn accept_header_does_not_overflow_at_max_clock() {
+        // Adding two hours to a clock at u32::MAX must not overflow the future-time bound
+        let mut chain = setup_test_chain(Network::Regtest, AssumeValidArg::Disabled, None);
+        chain.clock = || u32::MAX;
+        let header = mined_regtest_child_of(&genesis_block(Network::Regtest).header, 2);
+
+        assert_ok!(chain.accept_header(header));
+    }
+
+    #[test]
+    fn builder_sets_the_clock() {
+        let genesis = genesis_block(Network::Regtest);
+        let header = mined_regtest_child_of(&genesis.header, 2);
+        let builder = || {
+            ChainStateBuilder::new()
+                .with_chainstore(test_chainstore(None))
+                .with_chain_params(ChainParams::from(Network::Regtest))
+                .with_tip((genesis.block_hash(), 0), genesis.header)
+        };
+
+        // A clock at the epoch puts any regtest header more than two hours ahead
+        let chain = builder().with_clock(|| 0).build().unwrap();
+        assert!(matches!(
+            chain.accept_header(header),
+            Err(BlockchainError::BlockValidation(
+                BlockValidationErrors::TimeTooNew(hash)
+            )) if hash == header.block_hash()
+        ));
+
+        // Without one, the builder falls back to the system clock
+        let chain = builder().build().unwrap();
+        assert_ok!(chain.accept_header(header));
     }
 
     #[test]
