@@ -5,6 +5,7 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use bitcoin::BlockHash;
 use bitcoin::Transaction;
 use bitcoin::p2p::ServiceFlags;
 use bitcoin::p2p::address::AddrV2Message;
@@ -36,8 +37,8 @@ use crate::node::running_ctx::RunningNode;
 use crate::node_context::NodeContext;
 use crate::node_context::PeerId;
 use crate::node_handle::NodeResponse;
+use crate::node_handle::PeerInfo;
 use crate::node_handle::UserRequest;
-use crate::node_interface::PeerInfo;
 use crate::p2p_wire::error::WireError;
 use crate::p2p_wire::peer::PeerMessages;
 use crate::p2p_wire::peer::Version;
@@ -64,8 +65,13 @@ where
     ///
     /// Each candidate weight is computed as `lowest_time / time_i`. For instance, if we have two
     /// candidates with latencies of 50ms and 100ms, weights are 1.0 and 0.5 respectively, and the
-    /// probability of being chosen is 2/3 and 1/3.
-    fn choose_peer_by_latency(&self, service: ServiceFlags) -> Option<(&PeerId, &LocalPeerView)> {
+    /// probability of being chosen is 2/3 and 1/3. If `exclude` is `Some`, that peer is never
+    /// considered a candidate.
+    fn choose_peer_by_latency(
+        &self,
+        service: ServiceFlags,
+        exclude: Option<PeerId>,
+    ) -> Option<(&PeerId, &LocalPeerView)> {
         // Epsilon is a small positive floor for `f64`. If by any chance a peer has extremely low
         // message latency, we clamp it to `EPS` so `lowest_time / time_i` stays finite and stable.
         const EPS: f64 = 1e-9;
@@ -73,7 +79,11 @@ where
         let candidates: Vec<(&PeerId, &LocalPeerView, f64)> = self
             .peers
             .iter()
-            .filter(|(_, peer)| peer.services.has(service) && peer.state == PeerStatus::Ready)
+            .filter(|(id, peer)| {
+                Some(**id) != exclude
+                    && peer.services.has(service)
+                    && peer.state == PeerStatus::Ready
+            })
             .filter_map(|(id, peer)| {
                 // Get the average message latency from each peer
                 let Some(t) = peer.message_times.value() else {
@@ -127,8 +137,29 @@ where
         request: NodeRequest,
         required_service: ServiceFlags,
     ) -> Result<PeerId, WireError> {
+        self.send_to_fast_peer_inner(request, required_service, None)
+    }
+
+    /// Same as [`Self::send_to_fast_peer`], but never picks the `excluded` peer.
+    ///
+    /// Returns [`WireError::NoPeersAvailable`] if no other eligible peer exists.
+    pub(crate) fn send_to_fast_peer_excluding(
+        &self,
+        request: NodeRequest,
+        required_service: ServiceFlags,
+        excluded: PeerId,
+    ) -> Result<PeerId, WireError> {
+        self.send_to_fast_peer_inner(request, required_service, Some(excluded))
+    }
+
+    fn send_to_fast_peer_inner(
+        &self,
+        request: NodeRequest,
+        required_service: ServiceFlags,
+        exclude: Option<PeerId>,
+    ) -> Result<PeerId, WireError> {
         let (peer_id, peer) = self
-            .choose_peer_by_latency(required_service)
+            .choose_peer_by_latency(required_service, exclude)
             .ok_or(WireError::NoPeersAvailable)?;
 
         peer.channel.send(request)?;
@@ -332,6 +363,7 @@ where
                 peer_data.services = version.services;
                 peer_data.user_agent.clone_from(&version.user_agent);
                 peer_data.height = version.blocks;
+                peer_data.protocol_version = version.protocol_version;
                 peer_data.transport_protocol = version.transport_protocol;
             }
 
@@ -366,6 +398,7 @@ where
             peer_data.user_agent.clone_from(&version.user_agent);
             peer_data.height = version.blocks;
             peer_data.time_offset = version.time_offset;
+            peer_data.protocol_version = version.protocol_version;
             peer_data.transport_protocol = version.transport_protocol;
 
             // If this peer doesn't have basic services, we disconnect it
@@ -662,6 +695,16 @@ where
         debug!("increasing banscore for peer {peer_id}");
 
         Ok(())
+    }
+
+    /// Punishes a peer for sending us a full block we never requested.
+    pub(crate) fn punish_unrequested_block(
+        &mut self,
+        peer: PeerId,
+        block_hash: BlockHash,
+    ) -> Result<(), WireError> {
+        warn!("Received block {block_hash} from peer {peer}, but we didn't ask for it");
+        self.increase_banscore(peer, 5)
     }
 
     /// Disconnects a peer and bans it for `T::BAN_TIME`.
@@ -966,6 +1009,13 @@ where
 
         let metrics = get_metrics();
         metrics.peer_count.set(self.peer_ids.len() as f64);
+
+        let utreexo_peers = self
+            .peer_by_service
+            .get(&service_flags::UTREEXO.into())
+            .map_or(0, |peers| peers.len());
+
+        metrics.utreexo_peer_count.set(utreexo_peers as f64);
     }
 
     pub(crate) fn has_utreexo_peers(&self) -> bool {
@@ -997,6 +1047,7 @@ where
             bip152_hb_from: false,
             initial_height: peer.height,
             time_offset: peer.time_offset,
+            protocol_version: peer.protocol_version,
             state: peer.state,
             kind: peer.kind,
             permissions: Vec::new(),

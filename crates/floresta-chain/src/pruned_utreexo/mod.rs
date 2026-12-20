@@ -33,6 +33,7 @@ use bitcoin::OutPoint;
 use bitcoin::Work;
 use bitcoin::block::Header as BlockHeader;
 use bitcoin::hashes::sha256;
+use chainparams::ChainParams;
 use rustreexo::node_hash::BitcoinNodeHash;
 use rustreexo::proof::Proof;
 use rustreexo::stump::Stump;
@@ -167,6 +168,8 @@ pub trait BlockchainInterface {
     /// Returns this chain's params
     fn get_params(&self) -> bitcoin::params::Params;
 
+    fn get_chain_params(&self) -> ChainParams;
+
     /// Returns our current acc
     fn acc(&self) -> Stump;
 
@@ -197,9 +200,17 @@ pub trait BlockchainInterface {
 /// can notify new blocks and transactions to a chainstate, allowing it to update it's state.
 pub trait UpdatableChainstate {
     /// This is one of the most important methods for a ChainState,
-    /// it gets a block and some utreexo data, validates this block and
-    /// connects to our chain of blocks. This function is meant to be atomic
-    /// and prone of running in parallel.
+    /// it gets a block and some utreexo data, verifies the utreexo proof,
+    /// validates the block's transactions and connects it to our chain of
+    /// blocks. This function is meant to be atomic and prone of running
+    /// in parallel.
+    ///
+    /// The structural checks (merkle root, witness commitment and block weight}
+    /// are NOT run here: the caller must have called
+    /// [`BlockExt::check_block_structure`] on this block beforehand,
+    /// e.g. when it first arrived from the network.
+    ///
+    /// [`BlockExt::check_block_structure`]: crate::extensions::BlockExt::check_block_structure
     fn connect_block(
         &self,
         block: &Block,
@@ -249,6 +260,8 @@ pub trait UpdatableChainstate {
     ///
     /// This mimics the behaviour of checking every block before this block, and continues
     /// from this point
+    ///
+    /// Returns `false`, and changes nothing, if `tip` is not in our best chain.
     fn mark_chain_as_assumed(&self, acc: Stump, tip: BlockHash) -> Result<bool, BlockchainError>;
     /// Returns the current accumulator
     fn get_acc(&self) -> Stump;
@@ -336,6 +349,10 @@ impl<T: BlockchainInterface> BlockchainInterface for Arc<T> {
 
     fn get_params(&self) -> bitcoin::params::Params {
         T::get_params(self)
+    }
+
+    fn get_chain_params(&self) -> ChainParams {
+        T::get_chain_params(self)
     }
 
     fn acc(&self) -> Stump {

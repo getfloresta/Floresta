@@ -85,6 +85,16 @@ fn main() {
         zmq_address: params.zmq_address,
         #[cfg(feature = "json-rpc")]
         json_rpc_address: params.rpc_address,
+        #[cfg(feature = "json-rpc")]
+        rpc_user: params.rpc_user,
+        #[cfg(feature = "json-rpc")]
+        rpc_password: params.rpc_password,
+        #[cfg(feature = "json-rpc")]
+        rpc_auth: params.rpc_auth,
+        #[cfg(feature = "json-rpc")]
+        rpc_cookie_file: params.rpc_cookie_file,
+        #[cfg(feature = "json-rpc")]
+        no_rpc_cookie_file: params.no_rpc_cookie_file,
         generate_cert: params.generate_cert,
         wallet_descriptor: params.wallet_descriptor,
         filters_start_height: params.filters_start_height,
@@ -130,13 +140,21 @@ fn main() {
         false => Level::INFO,
     };
 
+    // Like Core, keep the whole log while debugging.
+    let shrink_log_file = !params.no_shrink_log_file && !config.debug;
+
     // The guard must stay alive until the end of `main` to flush file logs when dropped.
-    let _logger_guard = start_logger(config.log_file.as_ref(), config.log_to_stdout, log_level)
-        .unwrap_or_else(|e| {
-            let path = config.log_file.as_deref().unwrap_or(Path::new(""));
-            eprintln!("Could not open log file {}: {e}", path.display());
-            exit(1);
-        });
+    let _logger_guard = start_logger(
+        config.log_file.as_ref(),
+        shrink_log_file,
+        config.log_to_stdout,
+        log_level,
+    )
+    .unwrap_or_else(|e| {
+        let path = config.log_file.as_deref().unwrap_or(Path::new(""));
+        eprintln!("Could not open log file {}: {e}", path.display());
+        exit(1);
+    });
 
     let _rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -185,6 +203,20 @@ fn main() {
     drop(_logger_guard);
 }
 
+// TODO: Use floresta_common::data_subdir once a release containing
+// https://github.com/getfloresta/Floresta/pull/1348 is available.
+/// Data-directory subdirectory for `network`, or `None` for mainnet (which sits
+/// at the datadir root). Mirrors Bitcoin Core's `<datadir>/[<net>/]` layout.
+fn data_subdir(network: Network) -> Option<&'static str> {
+    match network {
+        Network::Bitcoin => None,
+        Network::Signet => Some("signet"),
+        Network::Testnet => Some("testnet3"),
+        Network::Testnet4 => Some("testnet4"),
+        Network::Regtest => Some("regtest"),
+    }
+}
+
 /// Assemble the data directory [`PathBuf`] for the given [`Network`].
 ///
 /// The data directory path is determined in this order:
@@ -199,7 +231,7 @@ fn main() {
 ///
 /// Paths with redundant slashes are automatically normalized.
 fn datadir_path(base_dir: Option<impl AsRef<Path>>, network: Network) -> PathBuf {
-    let base_dir = base_dir
+    let mut base_dir = base_dir
         .map(|p| {
             let s = p.as_ref().to_string_lossy().replace('\\', "/");
             Path::new(&s).components().collect::<PathBuf>()
@@ -210,13 +242,10 @@ fn datadir_path(base_dir: Option<impl AsRef<Path>>, network: Network) -> PathBuf
                 .join(".floresta")
         });
 
-    match network {
-        Network::Bitcoin => base_dir,
-        Network::Signet => base_dir.join("signet"),
-        Network::Testnet => base_dir.join("testnet3"),
-        Network::Testnet4 => base_dir.join("testnet4"),
-        Network::Regtest => base_dir.join("regtest"),
+    if let Some(subdir) = data_subdir(network) {
+        base_dir.push(subdir);
     }
+    base_dir
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 [package]
 name = "floresta"
-version = "0.5.0"
+version = "0.6.0"
 description = "A modular and extensible framework for building Utreexo-based Bitcoin nodes"
 authors = ["Floresta Developers <contact@getfloresta.org>"]
 documentation = "https://docs.getfloresta.sh/floresta"
@@ -25,7 +25,7 @@ required-features = ["chain-flat-chainstore"]
 [[example]]
 name = "node"
 path = "examples/node.rs"
-required-features = ["chain-flat-chainstore", "mempool", "wire"]
+required-features = ["chain-flat-chainstore", "domain-node-interface", "mempool", "wire"]
 
 [[example]]
 name = "watch-only"
@@ -60,9 +60,10 @@ default = []
 full = [
     "chain-bitcoinkernel",
     "chain-flat-chainstore",
+    "chain-std",
     "common-std",
     "compact-filters",
-    "domain",
+    "domain-node-interface",
     "electrum",
     "mempool",
     "metrics",
@@ -77,6 +78,7 @@ chain = ["dep:floresta-chain"]
 chain-bitcoinkernel = ["chain", "floresta-chain/bitcoinkernel"]
 chain-flat-chainstore = ["chain", "floresta-chain/flat-chainstore"]
 chain-metrics = ["chain", "floresta-chain/metrics"]
+chain-std = ["chain", "floresta-chain/std"]
 
 # floresta-common
 common = ["dep:floresta-common"]
@@ -88,6 +90,7 @@ compact-filters = ["dep:floresta-compact-filters"]
 # floresta-domain
 domain = ["dep:floresta-domain"]
 domain-mempool = ["domain", "floresta-domain/mempool"]
+domain-node-interface = ["domain", "floresta-domain/node-interface"]
 domain-wallet = ["domain", "floresta-domain/wallet"]
 
 # floresta-electrum

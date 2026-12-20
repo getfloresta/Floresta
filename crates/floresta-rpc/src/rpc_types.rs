@@ -6,21 +6,23 @@ use core::fmt::Display;
 use core::fmt::Formatter;
 use std::path::PathBuf;
 
+pub use RpcTypes::AddrManInfoNetwork;
+pub use RpcTypes::CoinbaseTransaction;
+pub use RpcTypes::DeploymentInfo;
+pub use RpcTypes::GetAddrManInfo;
+pub use RpcTypes::GetBlockHeaderVerbose;
+pub use RpcTypes::GetBlockVerboseOne;
+pub use RpcTypes::GetBlockchainInfo;
+pub use RpcTypes::GetDeploymentInfo;
+pub use RpcTypes::GetNetworkInfo;
+pub use RpcTypes::GetNetworkInfoNetwork;
+pub use RpcTypes::GetRawTransactionVerbose;
+pub use RpcTypes::GetTxOut;
+pub use RpcTypes::RawTransactionInput;
+pub use RpcTypes::RawTransactionOutput;
 pub use corepc_types::ScriptPubKey;
 pub use corepc_types::ScriptSig;
-pub use corepc_types::v30::GetAddrManInfo;
-pub use corepc_types::v30::GetBlockHeaderVerbose;
-pub use corepc_types::v30::GetBlockVerboseOne;
-pub use corepc_types::v30::GetBlockchainInfo;
-pub use corepc_types::v30::GetDeploymentInfo;
-pub use corepc_types::v30::GetNetworkInfo;
-pub use corepc_types::v30::GetTxOut;
-pub use corepc_types::v31::AddrManInfoNetwork;
-pub use corepc_types::v31::DeploymentInfo;
-pub use corepc_types::v31::GetNetworkInfoNetwork;
-pub use corepc_types::v31::GetRawTransactionVerbose;
-pub use corepc_types::v31::RawTransactionInput;
-pub use corepc_types::v31::RawTransactionOutput;
+pub use corepc_types::v31 as RpcTypes;
 use floresta_proc_macro::enum_str_map;
 use serde::Deserialize;
 use serde::Serialize;
@@ -39,6 +41,7 @@ pub struct PeerInfo {
     /// This peer's ID in the peer manager.
     pub id: u32,
     /// The network address for this peer.
+    #[serde(rename = "addr")]
     pub address: String,
     /// Hex-encoded bitfield with the services this peer advertises.
     pub services: String,
@@ -48,8 +51,11 @@ pub struct PeerInfo {
     /// Whether this peer requested mempool transaction relay from us.
     #[serde(rename = "relaytxes")]
     pub relay_txs: bool,
+    /// The protocol version this peer advertised, e.g. 70016.
+    pub version: u32,
     /// User agent is a string that represents the client being used by our peer. E.g.
     /// /Satoshi-26.0/ for bitcoin core version 26
+    #[serde(rename = "subver")]
     pub user_agent: String,
     /// Whether this peer connection is inbound.
     pub inbound: bool,
@@ -67,6 +73,7 @@ pub struct PeerInfo {
     /// We can connect with peers for different reasons. E.g. we can connect to a peer to
     /// see if it has a block we're missing, or just to check if that address is still alive.
     /// Possible values are: outbound-full-relay, block-relay-only, manual, feeler, and addr-fetch.
+    #[serde(rename = "connection_type")]
     pub kind: String,
     /// The state of this peer
     ///
@@ -75,6 +82,7 @@ pub struct PeerInfo {
     /// Special permissions granted to this peer.
     pub permissions: Vec<String>,
     /// The transport protocol used with peer.
+    #[serde(rename = "transport_protocol_type")]
     pub transport_protocol: String,
 }
 

@@ -51,6 +51,7 @@ readme = "README.md"
 [workspace.dependencies]
 # All dependencies MUST be pinned precisely with `X.Y.z`
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tracing", "tokio"] }
+base64 = { version = "=0.22.1", default-features = false, features = ["std"] }
 bitcoin = { version = "=0.32.8", default-features = false }
 bitcoin_hashes = { version = "=1.1.0", default-features = false }
 clap = { version = "=4.6.1", default-features = false, features = ["derive", "std", "error-context"] }
@@ -65,7 +66,7 @@ rand = { version = "=0.10.2" }
 rcgen = { version = "=0.14.7", default-features = false, features = ["aws_lc_rs", "pem"] } # note: >0.14.7 requires Rust 1.86.0
 rustreexo = { version = "=0.7.0" }
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = { version = "=1.0.150" }
+serde_json = { version = "=1.0.157" }
 spin = { version = "=0.10.1", default-features = false, features = ["spin_mutex", "rwlock"] }
 tempfile = { version = "=3.27.0" }
 tokio = { version = "=1.53.3", features = ["net", "time", "rt-multi-thread", "signal", "macros"] }

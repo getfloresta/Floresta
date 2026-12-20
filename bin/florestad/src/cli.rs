@@ -47,6 +47,13 @@ pub struct Cli {
     /// Core's `--nodebuglogfile` spelling also works.
     pub no_log_file: bool,
 
+    #[arg(long, alias = "noshrinkdebugfile")]
+    /// Don't trim the log file on startup
+    ///
+    /// By default, a log file over 11MB is cut down to its last 10MB on startup.
+    /// Only `--debug` skips this; raising the level with `RUST_LOG` doesn't.
+    pub no_shrink_log_file: bool,
+
     #[arg(long, value_name = "PATH")]
     /// Where should we store data. This is the directory where we'll store the chainstate,
     /// the wallet, the logs, the compact block filters, the Utreexo state, etc.
@@ -120,6 +127,32 @@ pub struct Cli {
     #[arg(long, value_name = "PORT")]
     /// The port where the Prometheus metrics server should listen (defaults to a network-specific port)
     pub metrics_port: Option<u16>,
+
+    #[arg(long, value_name = "USER")]
+    /// Username for `-rpcuser`/`-rpcpassword` auth.
+    pub rpc_user: Option<String>,
+
+    #[arg(long, value_name = "PASS")]
+    /// Password for `-rpcuser`/`-rpcpassword` auth; setting it disables cookie auth.
+    pub rpc_password: Option<String>,
+
+    #[arg(long, value_name = "LINE", action = clap::ArgAction::Append)]
+    /// Pre-hashed credential entry in `<user>:<salt_hex>$<hash_hex>` format.
+    /// Generate with Bitcoin Core's `share/rpcauth/rpcauth.py`. Repeat for
+    /// multiple users.
+    pub rpc_auth: Vec<String>,
+
+    #[arg(long, value_name = "PATH")]
+    /// Override the path where florestad writes the RPC cookie file.
+    /// Absolute paths are used as-is; relative paths are joined against the
+    /// net-specific data directory. Any file at this path is replaced on
+    /// start and removed on shutdown.
+    pub rpc_cookie_file: Option<PathBuf>,
+
+    #[arg(long)]
+    /// Disable cookie auth entirely. Configured `-rpcuser`/`-rpcpassword` or
+    /// `-rpcauth` entries still work; no cookie file is written.
+    pub no_rpc_cookie_file: bool,
 
     #[arg(long, value_name = "HEIGHT")]
     /// Download block filters starting at this height. Negative numbers are relative to the current tip.
@@ -214,7 +247,7 @@ pub struct Cli {
     ///
     /// The Electrum server is what feeds newly validated blocks into the watch-only wallet, so
     /// while this flag is set the wallet will not update for new blocks. You can still catch the
-    /// wallet up afterwards with the `rescan` RPC.
+    /// wallet up afterwards with the `rescanblockchain` RPC.
     pub disable_electrum: bool,
 
     #[cfg(feature = "zmq-server")]

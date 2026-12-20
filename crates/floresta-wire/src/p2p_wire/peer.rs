@@ -42,6 +42,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::debug;
 use tracing::error;
+use tracing::trace;
 use tracing::warn;
 
 use self::peer_utils::make_pong;
@@ -184,6 +185,7 @@ pub struct Peer<T: AsyncWrite + Unpin + Send + Sync> {
     blocks_only: bool,
     services: ServiceFlags,
     time_offset: i64,
+    protocol_version: u32,
     user_agent: String,
     messages: u64,
     start_time: Instant,
@@ -411,7 +413,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
 
     pub async fn handle_node_request(&mut self, request: NodeRequest) -> Result<()> {
         assert_eq!(self.state, State::Connected);
-        debug!("Handling node request: {request:?}");
+        trace!("Handling node request: {request:?}");
         match request {
             NodeRequest::GetBlock(block_hashes, witness) => {
                 let inv = block_hashes
@@ -517,7 +519,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
         self.last_message = time;
         self.messages += 1;
 
-        debug!("Received {} from peer {}", message.command(), self.id);
+        trace!("Received {} from peer {}", message.command(), self.id);
         match self.state {
             State::Connected => match message {
                 NetworkMessage::Inv(inv) => {
@@ -700,7 +702,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
                     self.send_to_node(
                         PeerMessages::Ready(Version {
                             user_agent: self.user_agent.clone(),
-                            protocol_version: 0,
+                            protocol_version: self.protocol_version,
                             id: self.id,
                             blocks: self.current_best_block.unsigned_abs(),
                             address_id: self.address.id,
@@ -731,7 +733,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
 
 impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
     pub async fn write(&mut self, msg: NetworkMessage) -> Result<()> {
-        debug!("Writing {} to peer {}", msg.command(), self.id);
+        trace!("Writing {} to peer {}", msg.command(), self.id);
         self.writer.write_message(msg).await?;
         Ok(())
     }
@@ -783,6 +785,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
             node_tx,
             services: ServiceFlags::NONE,
             time_offset: 0,
+            protocol_version: 0,
             messages: 0,
             start_time: Instant::now(),
             user_agent: "".into(),
@@ -815,6 +818,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
             .expect("system time should not be before UNIX epoch")
             .as_secs() as i64;
         self.time_offset = version.timestamp.saturating_sub(now);
+        self.protocol_version = version.version;
         self.user_agent = version.user_agent;
         self.blocks_only = !version.relay;
         self.current_best_block = version.start_height;
@@ -1046,6 +1050,7 @@ mod tests {
             node_tx,
             services: ServiceFlags::NONE,
             time_offset: 0,
+            protocol_version: 0,
             messages: 0,
             shutdown: false,
             last_ping: Some(Instant::now()),

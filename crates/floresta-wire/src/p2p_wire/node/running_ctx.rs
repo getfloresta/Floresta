@@ -736,7 +736,9 @@ where
                     }
 
                     PeerMessages::Block(block) => {
-                        self.request_block_proof(block, peer)?;
+                        if let Some(block) = self.handle_received_block(block, peer)? {
+                            self.request_block_proof(block, peer)?;
+                        }
                     }
 
                     PeerMessages::Headers(headers) => {
@@ -1017,6 +1019,7 @@ mod tests {
                 kind,
                 height: 1,
                 time_offset: 0,
+                protocol_version: 0,
                 banscore: 0,
                 transport_protocol: TransportProtocol::V2,
             },
