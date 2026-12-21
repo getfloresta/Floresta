@@ -160,7 +160,7 @@ mod tests {
             }
         );
         assert_eq!(node.chain.get_validation_index().unwrap(), 0);
-        assert_eq!(node.chain.get_acc().leaves, 0);
+        assert_eq!(node.chain.get_tip_acc().leaves, 0);
         assert_eq!(node.witness_mode, WitnessMode::Full);
     }
 
@@ -188,7 +188,7 @@ mod tests {
             let mut node = setup_node_with_assume_valid::<SwiftSync>(args, assume_valid);
             node.last_block_request = 2;
             let tip = node.chain.get_best_block().unwrap();
-            let acc = node.chain.get_acc();
+            let acc = node.chain.get_tip_acc();
             let ibd = node.chain.ibd_state();
 
             let node = timeout(Duration::from_secs(1), node.run(|_| {}))
@@ -200,7 +200,7 @@ mod tests {
             assert!(!node.was_aborted());
             assert_eq!(node.chain.get_validation_index().unwrap(), 0);
             assert_eq!(node.chain.get_best_block().unwrap(), tip);
-            assert_eq!(node.chain.get_acc(), acc);
+            assert_eq!(node.chain.get_tip_acc(), acc);
             assert_eq!(node.chain.ibd_state(), ibd);
             assert_eq!(node.last_block_request, 2);
             assert_eq!(node.witness_mode, WitnessMode::Full);
@@ -264,7 +264,7 @@ mod tests {
             )
             .unwrap();
         node.last_block_request = 2;
-        let acc = node.chain.get_acc();
+        let acc = node.chain.get_tip_acc();
 
         let node = timeout(Duration::from_secs(1), node.run(|_| {}))
             .await
@@ -274,7 +274,7 @@ mod tests {
         // Skip SwiftSync without changing the validated stump, request cursor, or witness mode
         assert!(!node.was_aborted());
         assert_eq!(node.chain.get_validation_index().unwrap(), 1);
-        assert_eq!(node.chain.get_acc(), acc);
+        assert_eq!(node.chain.get_tip_acc(), acc);
         assert_eq!(node.last_block_request, 2);
         assert_eq!(node.witness_mode, WitnessMode::Full);
         assert!(!matches!(
@@ -333,6 +333,6 @@ mod tests {
             (0, genesis.block_hash())
         );
         assert_eq!(node.chain.get_block_height(&hash).unwrap(), None);
-        assert_eq!(node.chain.get_acc().leaves, 0);
+        assert_eq!(node.chain.get_tip_acc().leaves, 0);
     }
 }

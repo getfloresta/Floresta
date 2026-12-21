@@ -329,10 +329,6 @@ impl UpdatableChainstate for PartialChainState {
         self.inner().current_acc.roots.clone()
     }
 
-    fn get_acc(&self) -> Stump {
-        self.inner().current_acc.clone()
-    }
-
     //these are no-ops, you can call them, but they won't do anything
 
     fn flush(&self) -> Result<(), BlockchainError> {
@@ -398,8 +394,12 @@ impl BlockchainInterface for PartialChainState {
         self.inner().chain_params()
     }
 
-    fn acc(&self) -> Stump {
+    fn get_tip_acc(&self) -> Stump {
         self.inner().current_acc.clone()
+    }
+
+    fn get_acc(&self, _block: BlockHash) -> Result<Option<Stump>, Self::Error> {
+        unimplemented!("partialChainState only holds the tip acc, prefer get_tip_acc")
     }
 
     fn size_on_disk(&self) -> Result<u64, Self::Error> {
@@ -594,7 +594,7 @@ mod tests {
 
             assert_eq!(chainstate.has_invalid_blocks(), caches_error);
             assert_eq!(chainstate.inner().current_height, 0);
-            assert_eq!(chainstate.get_acc(), Stump::default());
+            assert_eq!(chainstate.get_tip_acc(), Stump::default());
         }
         run(
             "0000002000226e46111a0b59caaf126043eb5bbf28c34f3a5e332a1fc7b2b73cf188910f39adbcd7823048d34357bdca86cd47172afe2a4af8366b5b34db36df89386d49b23ec964ffff7f20000000000101000000010000000000000000000000000000000000000000000000000000000000000000ffffffff165108feddb99c6b8435060b2f503253482f627463642fffffffff0100f2052a01000000160014806cef41295922d32ddfca09c26cc4acd36c3ed000000000",
@@ -639,7 +639,7 @@ mod tests {
     #[test]
     fn partial_chain_rejects_invalid_coinbase_without_advancing() {
         let (chain, mut block) = chain_with_validated_parent();
-        let acc = chain.get_acc();
+        let acc = chain.get_tip_acc();
         block.txdata[0].input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
         block.header.merkle_root = block.compute_merkle_root().unwrap();
         chain.inner_mut().blocks[2] = block.header;
@@ -663,7 +663,7 @@ mod tests {
         assert!(chain.has_invalid_blocks());
         assert_eq!(chain.inner().current_height, 1);
         assert!(!chain.inner().is_sync());
-        assert_eq!(chain.get_acc(), acc);
+        assert_eq!(chain.get_tip_acc(), acc);
     }
 
     #[test]
@@ -674,7 +674,7 @@ mod tests {
             BlockValidationErrors::CoinbaseNotMatured,
         ] {
             let (chain, mut block) = chain_with_validated_parent();
-            let acc = chain.get_acc();
+            let acc = chain.get_tip_acc();
             // Spending this block's coinbase needs no peer-supplied UTXO data.
             let mut tx = block.txdata[0].clone();
             tx.input[0].previous_output = OutPoint::new(block.txdata[0].compute_txid(), 0);
@@ -704,14 +704,14 @@ mod tests {
             assert!(chain.has_invalid_blocks());
             assert_eq!(chain.inner().current_height, 1);
             assert!(!chain.inner().is_sync());
-            assert_eq!(chain.get_acc(), acc);
+            assert_eq!(chain.get_tip_acc(), acc);
         }
     }
 
     #[test]
     fn partial_chain_missing_ancestor_is_retryable() {
         let (chain, block) = chain_with_validated_parent();
-        let acc = chain.get_acc();
+        let acc = chain.get_tip_acc();
         let headers = core::mem::take(&mut chain.inner_mut().blocks);
 
         assert!(matches!(
@@ -720,7 +720,7 @@ mod tests {
         ));
         assert!(!chain.has_invalid_blocks());
         assert_eq!(chain.inner().current_height, 1);
-        assert_eq!(chain.get_acc(), acc);
+        assert_eq!(chain.get_tip_acc(), acc);
 
         chain.inner_mut().blocks = headers;
         assert_eq!(
@@ -731,7 +731,7 @@ mod tests {
         );
         assert!(!chain.has_invalid_blocks());
         assert!(chain.inner().is_sync());
-        assert_eq!(chain.get_acc().leaves, acc.leaves + 1);
+        assert_eq!(chain.get_tip_acc().leaves, acc.leaves + 1);
     }
 
     #[test]
@@ -790,7 +790,7 @@ mod tests {
                     .connect_block(parent, Proof::default(), HashMap::new(), vec![])
                     .unwrap();
             }
-            let acc = chain.get_acc();
+            let acc = chain.get_tip_acc();
             assert_eq!(acc.leaves, 1);
             // An omitted external leaf is retryable, even with an empty proof.
             assert!(matches!(
@@ -800,7 +800,7 @@ mod tests {
             ));
             assert!(!chain.has_invalid_blocks());
             assert_eq!(chain.inner().current_height, 100);
-            assert_eq!(chain.get_acc(), acc);
+            assert_eq!(chain.get_tip_acc(), acc);
             let (bad_hashes, bad_inputs) = process_proof(
                 &[forged_leaf],
                 &block.txdata,
@@ -821,7 +821,7 @@ mod tests {
             ));
             assert!(!chain.has_invalid_blocks());
             assert_eq!(chain.inner().current_height, 100);
-            assert_eq!(chain.get_acc(), acc);
+            assert_eq!(chain.get_tip_acc(), acc);
 
             let (hashes, inputs) = process_proof(
                 slice::from_ref(&honest_leaf),
@@ -839,7 +839,7 @@ mod tests {
             );
             assert!(!chain.has_invalid_blocks());
             assert!(chain.inner().is_sync());
-            assert_eq!(chain.get_acc().leaves, 2);
+            assert_eq!(chain.get_tip_acc().leaves, 2);
         }
     }
 
@@ -878,7 +878,7 @@ mod tests {
     #[test]
     fn partial_chain_bad_proof_does_not_poison_valid_retry() {
         let (chain, block) = chain_with_validated_parent();
-        let acc = chain.get_acc();
+        let acc = chain.get_tip_acc();
         // Target 0 exists, but this hash is not its committed leaf.
         let proof = Proof {
             targets: vec![0],
@@ -895,7 +895,7 @@ mod tests {
         ));
         assert!(!chain.has_invalid_blocks());
         assert_eq!(chain.inner().current_height, 1);
-        assert_eq!(chain.get_acc(), acc);
+        assert_eq!(chain.get_tip_acc(), acc);
 
         assert_eq!(
             chain
@@ -905,7 +905,7 @@ mod tests {
         );
         assert!(!chain.has_invalid_blocks());
         assert!(chain.inner().is_sync());
-        assert_eq!(chain.get_acc().leaves, acc.leaves + 1);
+        assert_eq!(chain.get_tip_acc().leaves, acc.leaves + 1);
     }
 
     fn test_pchain_inner_with_times(times: &[u32]) -> PartialChainStateInner {
