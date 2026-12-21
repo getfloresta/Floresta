@@ -95,6 +95,14 @@ pub trait BlockchainRpc {
         hash: BlockHash,
         verbosity: Option<bool>,
     ) -> Result<GetBlockHeaderRes, Self::Error>;
+
+    #[doc = include_str!("../../../doc/rpc/verifyutxochaintipinclusionproof.md")]
+    fn verify_utxo_chain_tip_inclusion_proof(
+        &self,
+        proof: String,
+        verbosity: Option<u8>,
+        blockhash: Option<BlockHash>,
+    ) -> Result<VerifyUtxoChainTipInclusionProofRes, Self::Error>;
 }
 
 #[floresta_proc_macro::maybe_async]
@@ -240,6 +248,7 @@ pub enum RpcMethods {
     GetTxOutProof,
     GetRoots,
     GetBlockHeader,
+    VerifyUtxoChainTipInclusionProof,
 
     // Wallet
     LoadDescriptor,

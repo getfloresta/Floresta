@@ -123,6 +123,17 @@ impl<T: JsonRPCClient> BlockchainRpc for T {
 
         self.call(&RpcMethods::GetBlockHeader, &params)
     }
+
+    fn verify_utxo_chain_tip_inclusion_proof(
+        &self,
+        proof: String,
+        verbosity: Option<u8>,
+        blockhash: Option<BlockHash>,
+    ) -> Result<VerifyUtxoChainTipInclusionProofRes> {
+        let params = rpc_params([proof.into(), verbosity.into(), blockhash.into()]);
+
+        self.call(&RpcMethods::VerifyUtxoChainTipInclusionProof, &params)
+    }
 }
 
 impl<T: JsonRPCClient> WalletRpc for T {
@@ -457,6 +468,31 @@ mod tests {
         assert_eq!(*client.method.borrow(), "getblockheader");
         assert_eq!(client.params.borrow().len(), 2);
         assert_eq!(*client.params.borrow(), expected_params);
+    }
+
+    #[test]
+    fn test_verify_utxo_chain_tip_inclusion_proof() {
+        let client = MockRpcClient::new();
+        client.set_result(Value::Bool(true));
+        let block_hash = BlockHash::all_zeros();
+
+        let result = client
+            .verify_utxo_chain_tip_inclusion_proof("00".into(), Some(0), Some(block_hash))
+            .unwrap();
+
+        assert!(matches!(
+            result,
+            VerifyUtxoChainTipInclusionProofRes::Zero(true)
+        ));
+        assert_eq!(*client.method.borrow(), "verifyutxochaintipinclusionproof");
+        assert_eq!(
+            *client.params.borrow(),
+            vec![
+                serde_json::json!("00"),
+                serde_json::json!(0),
+                serde_json::json!(block_hash.to_string())
+            ]
+        );
     }
 
     #[test]
