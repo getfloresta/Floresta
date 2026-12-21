@@ -19,4 +19,7 @@ mod blockchain;
 mod control;
 mod network;
 mod raw_transaction;
+#[cfg(test)]
+#[allow(unused, reason = "used in the next commit")]
+mod test_harness;
 mod wallet;
