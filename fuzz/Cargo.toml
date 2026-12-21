@@ -139,5 +139,21 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "tip_proof_des"
+path = "fuzz_targets/tip_proof_des.rs"
+test = false
+doc = false
+bench = false
+required-features = ["json-rpc"]
+
+[[bin]]
+name = "tip_proof_from_str"
+path = "fuzz_targets/tip_proof_from_str.rs"
+test = false
+doc = false
+bench = false
+required-features = ["json-rpc"]
+
 [lints]
 workspace = true
