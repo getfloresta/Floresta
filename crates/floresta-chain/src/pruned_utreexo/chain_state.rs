@@ -471,6 +471,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
 
         self.mark_chain_as_inactive(&current_best_block, fork_point.block_hash())?;
         self.mark_chain_as_active(&new_tip, fork_point.block_hash())?;
+        self.update_alt_tips(&current_best_block)?;
 
         self.change_active_chain(&new_tip, validation_index, depth, acc);
 
@@ -506,6 +507,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         let fork_hash = fork_point.block_hash();
         self.mark_chain_as_inactive(old_tip, fork_hash)?;
         self.mark_chain_as_active(new_tip, fork_hash)?;
+        self.update_alt_tips(old_tip)?;
 
         let mut header = *fork_point;
         while !self.is_genesis(&header) {
@@ -521,6 +523,24 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         self.change_active_chain(new_tip, genesis, depth, Stump::new());
         self.update_ibd(IBDState::ProofSync);
 
+        Ok(())
+    }
+
+    /// Keeps the alternative tips right after a reorg: tips now in the active chain leave, and
+    /// the old best tip becomes one.
+    fn update_alt_tips(&self, old_tip: &BlockHeader) -> Result<(), BlockchainError> {
+        let mut inner = write_lock!(self);
+        let mut tips = core::mem::take(&mut inner.best_block.alternative_tips);
+        tips.push(old_tip.block_hash());
+
+        let mut fork_tips = Vec::with_capacity(tips.len());
+        for tip in tips {
+            if let Some(DiskBlockHeader::InFork(..)) = inner.chainstore.get_header(&tip)? {
+                fork_tips.push(tip);
+            }
+        }
+
+        inner.best_block.alternative_tips = fork_tips;
         Ok(())
     }
 
@@ -2980,6 +3000,21 @@ mod test {
         assert_eq!(chain2.get_height().unwrap(), height);
     }
 
+    /// The two chains of `test_reorg.json`: 10 blocks on genesis, and 11 blocks forking from
+    /// block 5.
+    fn reorg_test_chains() -> (Vec<Block>, Vec<Block>) {
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+        let parse_blocks = |blocks: &[&str]| {
+            blocks
+                .iter()
+                .map(|s| deserialize_hex(s).unwrap())
+                .collect::<Vec<Block>>()
+        };
+
+        (parse_blocks(&blocks[0]), parse_blocks(&blocks[1]))
+    }
+
     #[test]
     fn test_fork_tips() {
         let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
@@ -3021,6 +3056,40 @@ mod test {
 
         // Second tip is the fork tip (4th fork block)
         assert_eq!(tips[1], long_chain[3].block_hash());
+    }
+
+    #[test]
+    fn test_fork_tips_after_reorg() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+        let (short_chain, long_chain) = reorg_test_chains();
+
+        for block in &short_chain {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        // 4 fork headers are a fork tip, the 6th one reorgs onto the long chain
+        for block in &long_chain[..6] {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        // The long chain is active, its old fork tip is gone, the old main chain tip is a fork
+        // tip
+        let tips = chain.get_chain_tips().unwrap();
+        assert_eq!(
+            tips,
+            [long_chain[5].block_hash(), short_chain[9].block_hash()]
+        );
+
+        // Extending the active chain changes no fork tip
+        for block in &long_chain[6..] {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        let tips = chain.get_chain_tips().unwrap();
+        assert_eq!(
+            tips,
+            [long_chain[10].block_hash(), short_chain[9].block_hash()]
+        );
     }
 
     #[test]
