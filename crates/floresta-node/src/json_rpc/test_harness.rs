@@ -142,7 +142,9 @@ pub(super) fn coinbase_only_block(prev: &Header, height: u32, script: &ScriptBuf
     block
 }
 
-/// The height in the input makes every coinbase, and so every block, unique.
+/// The height in the input makes every coinbase, and so every block, unique. An
+/// extra push keeps the script sig at least 2 bytes long, as consensus requires,
+/// at heights 1 to 16 too.
 fn coinbase(height: u32, script: &ScriptBuf) -> Transaction {
     Transaction {
         version: TxVersion::ONE,
@@ -151,6 +153,7 @@ fn coinbase(height: u32, script: &ScriptBuf) -> Transaction {
             previous_output: OutPoint::null(),
             script_sig: ScriptBuf::builder()
                 .push_int(i64::from(height))
+                .push_opcode(bitcoin::opcodes::OP_0)
                 .into_script(),
             sequence: Sequence::MAX,
             witness: Witness::new(),

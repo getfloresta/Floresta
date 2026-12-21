@@ -45,6 +45,24 @@ use crate::BlockchainError;
 use crate::prelude::*;
 use crate::pruned_utreexo::utxo_data::UtxoData;
 
+#[derive(Debug, Clone)]
+/// Information about a single chain tip, as returned by
+/// [`BlockchainInterface::get_chain_tips`].
+///
+/// The tip of the best header chain is always the first element in the
+/// returned vector. Alternative (fork) tips follow, sorted by height descending.
+pub struct ChainTipInfo {
+    /// Height of this tip.
+    pub height: u32,
+
+    /// Block hash of this tip.
+    pub hash: BlockHash,
+
+    /// Number of blocks between this tip and the fork point with the best
+    /// header chain. Always 0 for the best header tip.
+    pub branch_length: u32,
+}
+
 #[non_exhaustive]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 /// Our current IBD state, meaning which startup phase are we, if any.
@@ -149,8 +167,13 @@ pub trait BlockchainInterface {
         del_hashes: Vec<sha256::Hash>,
     ) -> Result<Stump, Self::Error>;
 
-    /// Returns all known chain tips, including the best one and forks
-    fn get_chain_tips(&self) -> Result<Vec<BlockHash>, Self::Error>;
+    /// Returns all known chain tips, including the best one and forks.
+    ///
+    /// The tip of the best header chain is always the first element, even
+    /// when its blocks are not validated yet. Alternative tips follow, sorted
+    /// by height descending. A fork tip whose branch reaches an invalid block
+    /// is left out.
+    fn get_chain_tips(&self) -> Result<Vec<ChainTipInfo>, Self::Error>;
 
     /// Validates a block according to Bitcoin's rules, without modifying our chain
     fn validate_block(
@@ -430,7 +453,7 @@ impl<T: BlockchainInterface> BlockchainInterface for Arc<T> {
         T::update_acc(self, acc, block, height, proof, del_hashes)
     }
 
-    fn get_chain_tips(&self) -> Result<Vec<BlockHash>, Self::Error> {
+    fn get_chain_tips(&self) -> Result<Vec<ChainTipInfo>, Self::Error> {
         T::get_chain_tips(self)
     }
 

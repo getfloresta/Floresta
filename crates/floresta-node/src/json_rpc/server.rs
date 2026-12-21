@@ -174,6 +174,10 @@ async fn handle_json_rpc_request(
                 .await
                 .map(|h| serde_json::to_value(h).expect(SERIALIZATION_EXPECT_MSG))
         }
+        RpcMethods::GetChainTips => state
+            .get_chain_tips()
+            .await
+            .map(|v| serde_json::to_value(v).expect(SERIALIZATION_EXPECT_MSG)),
         RpcMethods::GetDeploymentInfo => {
             let blockhash = get_optional(&params, 0, "blockhash")?;
 
@@ -591,5 +595,176 @@ mod tests {
 
             assert_eq!(asm, *expected_asm);
         }
+    }
+}
+
+#[cfg(test)]
+mod get_chain_tips_tests {
+    use bitcoin::BlockHash;
+    use bitcoin::WPubkeyHash;
+    use bitcoin::block::Header;
+    use bitcoin::hashes::Hash;
+    use floresta_chain::pruned_utreexo::UpdatableChainstate;
+    use rustreexo::proof::Proof;
+
+    use super::*;
+    use crate::json_rpc::test_harness::FakeNode;
+    use crate::json_rpc::test_harness::RegtestChain;
+    use crate::json_rpc::test_harness::coinbase_only_block;
+    use crate::json_rpc::test_harness::rpc_server;
+    use crate::json_rpc::test_harness::test_datadir;
+
+    /// Blocks mined on top of genesis.
+    const BLOCKS: u32 = 10;
+
+    /// The height the fork branches from.
+    const FORK_POINT: u32 = 5;
+
+    /// Blocks on the fork, on top of the fork point.
+    const FORK_BLOCKS: u32 = 3;
+
+    fn script(byte: u8) -> ScriptBuf {
+        ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([byte; 20]))
+    }
+
+    fn get_chain_tips_request() -> RpcRequest {
+        RpcRequest {
+            jsonrpc: Some("2.0".into()),
+            method: "getchaintips".into(),
+            params: None,
+            id: json!(1),
+        }
+    }
+
+    /// Validates the blocks of `regtest` up to `height`, as the node does after it gets them.
+    fn validate_up_to(regtest: &RegtestChain, height: u32) {
+        for block in &regtest.blocks[..height as usize] {
+            regtest
+                .chain
+                .connect_block(block, Proof::default(), HashMap::new(), Vec::new())
+                .unwrap();
+        }
+    }
+
+    /// Accepts the headers of a fork with less work than the main chain, and returns its tip.
+    fn accept_fork(regtest: &RegtestChain) -> Header {
+        let mut prev = regtest.block_at(FORK_POINT).header;
+        for height in FORK_POINT + 1..=FORK_POINT + FORK_BLOCKS {
+            let block = coinbase_only_block(&prev, height, &script(8));
+            regtest.chain.accept_header(block.header).unwrap();
+            prev = block.header;
+        }
+        prev
+    }
+
+    fn tip(height: u32, hash: BlockHash, branchlen: u32, status: &str) -> Value {
+        json!({
+            "height": height,
+            "hash": hash,
+            "branchlen": branchlen,
+            "status": status,
+        })
+    }
+
+    async fn get_chain_tips(dir: &std::path::Path, regtest: &RegtestChain) -> Value {
+        let rpc = rpc_server(dir, regtest, FakeNode::gone());
+        handle_json_rpc_request(get_chain_tips_request(), rpc)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn returns_only_the_active_tip_without_forks() {
+        let dir = test_datadir("getchaintips-active");
+        let regtest = RegtestChain::mine(&dir, BLOCKS, &script(7));
+        validate_up_to(&regtest, BLOCKS);
+
+        assert_eq!(
+            get_chain_tips(&dir, &regtest).await,
+            json!([tip(BLOCKS, regtest.tip().block_hash(), 0, "active")])
+        );
+    }
+
+    #[tokio::test]
+    async fn returns_a_shorter_fork_as_headers_only() {
+        let dir = test_datadir("getchaintips-fork");
+        let regtest = RegtestChain::mine(&dir, BLOCKS, &script(7));
+        validate_up_to(&regtest, BLOCKS);
+        let fork_tip = accept_fork(&regtest);
+
+        assert_eq!(
+            get_chain_tips(&dir, &regtest).await,
+            json!([
+                tip(BLOCKS, regtest.tip().block_hash(), 0, "active"),
+                tip(
+                    FORK_POINT + FORK_BLOCKS,
+                    fork_tip.block_hash(),
+                    FORK_BLOCKS,
+                    "headers-only"
+                ),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_the_header_tip_ahead_of_the_validated_tip() {
+        let dir = test_datadir("getchaintips-ibd");
+        let regtest = RegtestChain::mine(&dir, BLOCKS, &script(7));
+        let validated = 4;
+        validate_up_to(&regtest, validated);
+
+        // Bitcoin Core: the active tip is the last validated block, and the best header tip is
+        // a headers-only branch on top of it
+        assert_eq!(
+            get_chain_tips(&dir, &regtest).await,
+            json!([
+                tip(
+                    BLOCKS,
+                    regtest.tip().block_hash(),
+                    BLOCKS - validated,
+                    "headers-only"
+                ),
+                tip(
+                    validated,
+                    regtest.block_at(validated).block_hash(),
+                    0,
+                    "active"
+                ),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn measures_a_fork_above_the_validated_tip_from_the_validated_tip() {
+        let dir = test_datadir("getchaintips-ibd-fork");
+        let regtest = RegtestChain::mine(&dir, BLOCKS, &script(7));
+        let validated = 3;
+        validate_up_to(&regtest, validated);
+        let fork_tip = accept_fork(&regtest);
+
+        // Bitcoin Core measures every branch from where it leaves the validated chain
+        assert_eq!(
+            get_chain_tips(&dir, &regtest).await,
+            json!([
+                tip(
+                    BLOCKS,
+                    regtest.tip().block_hash(),
+                    BLOCKS - validated,
+                    "headers-only"
+                ),
+                tip(
+                    FORK_POINT + FORK_BLOCKS,
+                    fork_tip.block_hash(),
+                    FORK_POINT + FORK_BLOCKS - validated,
+                    "headers-only"
+                ),
+                tip(
+                    validated,
+                    regtest.block_at(validated).block_hash(),
+                    0,
+                    "active"
+                ),
+            ])
+        );
     }
 }

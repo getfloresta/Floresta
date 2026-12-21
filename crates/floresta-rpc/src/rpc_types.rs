@@ -7,12 +7,15 @@ use core::fmt::Formatter;
 use std::path::PathBuf;
 
 pub use RpcTypes::AddrManInfoNetwork;
+pub use RpcTypes::ChainTips;
+pub use RpcTypes::ChainTipsStatus;
 pub use RpcTypes::CoinbaseTransaction;
 pub use RpcTypes::DeploymentInfo;
 pub use RpcTypes::GetAddrManInfo;
 pub use RpcTypes::GetBlockHeaderVerbose;
 pub use RpcTypes::GetBlockVerboseOne;
 pub use RpcTypes::GetBlockchainInfo;
+pub use RpcTypes::GetChainTips;
 pub use RpcTypes::GetDeploymentInfo;
 pub use RpcTypes::GetNetworkInfo;
 pub use RpcTypes::GetNetworkInfoNetwork;

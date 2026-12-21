@@ -28,6 +28,7 @@ use bitcoin::params::Params;
 use floresta_chain::BlockConsumer;
 use floresta_chain::BlockchainError;
 use floresta_chain::ChainParams;
+use floresta_chain::ChainTipInfo;
 use floresta_chain::UtxoData;
 use floresta_chain::pruned_utreexo::BlockchainInterface;
 use floresta_chain::pruned_utreexo::IBDState;
@@ -147,7 +148,7 @@ impl BlockchainInterface for MockChain {
         unimplemented!("not needed by the unit tests")
     }
 
-    fn get_chain_tips(&self) -> Result<Vec<BlockHash>, Self::Error> {
+    fn get_chain_tips(&self) -> Result<Vec<ChainTipInfo>, Self::Error> {
         Ok(Vec::new())
     }
 
