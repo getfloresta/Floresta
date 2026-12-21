@@ -164,7 +164,7 @@ pub trait NetworkRpc {
     /// Returns information about the network we're connected to
     fn get_network_info(&self) -> Result<GetNetworkInfo, Self::Error>;
 
-    /// Returns information about the nodes added with `addnode`, or only about `node` if given.
+    #[doc = include_str!("../../../doc/rpc/getaddednodeinfo.md")]
     fn get_added_node_info(&self, node: Option<String>) -> Result<GetAddedNodeInfo, Self::Error>;
 
     /// Returns address manager statistics broken down by network.
