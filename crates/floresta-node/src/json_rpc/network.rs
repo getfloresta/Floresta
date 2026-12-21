@@ -10,7 +10,10 @@ use floresta_common::service_flags_strings;
 use floresta_domain::node_interface::NetworkMethods;
 use floresta_rpc::rpc_interfaces::NetworkRpc;
 use floresta_rpc::rpc_types::AddNodeCommand;
+use floresta_rpc::rpc_types::AddedNode;
+use floresta_rpc::rpc_types::AddedNodeAddress;
 use floresta_rpc::rpc_types::AddrManInfoNetwork;
+use floresta_rpc::rpc_types::GetAddedNodeInfo;
 use floresta_rpc::rpc_types::GetAddrManInfo;
 use floresta_rpc::rpc_types::GetNetworkInfo;
 use floresta_rpc::rpc_types::GetNetworkInfoNetwork;
@@ -20,6 +23,7 @@ use floresta_wire::address_man::NetworkStats;
 use floresta_wire::address_man::ReachableNetworks;
 use floresta_wire::bitcoin_socket_addr::BitcoinSocketAddr;
 use floresta_wire::bitcoin_socket_addr::SystemResolver;
+use floresta_wire::node_handle::AddedNodeInfo;
 
 use super::res::jsonrpc_interface::JsonRpcError;
 use super::server::RpcChain;
@@ -45,6 +49,24 @@ fn parse_mmmmpp(version: &str) -> usize {
         .unwrap_or(0);
 
     major * 10_000 + minor * 100 + patch
+}
+
+/// Converts the node's view of a manually added node into the `getaddednodeinfo` entry.
+fn to_rpc_added_node(info: AddedNodeInfo) -> AddedNode {
+    let addresses = info
+        .addresses
+        .into_iter()
+        .map(|address| AddedNodeAddress {
+            address: address.address.to_string(),
+            connected: address.connected,
+        })
+        .collect();
+
+    AddedNode {
+        added_node: info.addednode.to_string(),
+        connected: info.connected,
+        addresses,
+    }
 }
 
 impl<Blockchain: RpcChain> NetworkRpc for RpcImpl<Blockchain> {
@@ -210,6 +232,32 @@ impl<Blockchain: RpcChain> NetworkRpc for RpcImpl<Blockchain> {
         Ok(GetAddrManInfo(map))
     }
 
+    async fn get_added_node_info(&self, node: Option<String>) -> Result<GetAddedNodeInfo> {
+        // A filter that names no added node is an error, even when it does not parse as an
+        // address.
+        let node = node
+            .map(|address| {
+                BitcoinSocketAddr::parse_address(&address, Some(self.network), SystemResolver)
+            })
+            .transpose()
+            .map_err(|_| JsonRpcError::NodeNotAdded)?;
+
+        let is_filtered = node.is_some();
+        let added_nodes = self
+            .node
+            .get_added_node_info(node)
+            .await
+            .map_err(|e| JsonRpcError::Node(e.to_string()))?;
+
+        if is_filtered && added_nodes.is_empty() {
+            return Err(JsonRpcError::NodeNotAdded);
+        }
+
+        let added_nodes = added_nodes.into_iter().map(to_rpc_added_node).collect();
+
+        Ok(GetAddedNodeInfo(added_nodes))
+    }
+
     async fn get_network_info(&self) -> Result<GetNetworkInfo> {
         // Floresta does not listen for inbound connections, so every peer is outbound.
         let connections_in = 0;
@@ -272,7 +320,18 @@ impl<Blockchain: RpcChain> NetworkRpc for RpcImpl<Blockchain> {
 
 #[cfg(test)]
 mod tests {
+    use floresta_rpc::rpc_types::AddedNode;
+    use floresta_rpc::rpc_types::AddedNodeAddress;
+    use floresta_wire::bitcoin_socket_addr::BitcoinSocketAddr;
+    use floresta_wire::node_handle;
+    use floresta_wire::node_handle::AddedNodeInfo;
+
     use super::parse_mmmmpp;
+    use super::to_rpc_added_node;
+
+    fn address(address: &str) -> BitcoinSocketAddr {
+        address.parse().unwrap()
+    }
 
     #[test]
     fn parse_mmmmpp_encodes_semver_correctly() {
@@ -280,5 +339,43 @@ mod tests {
         assert_eq!(parse_mmmmpp("23.1.5"), 230_105);
         assert_eq!(parse_mmmmpp("1.2"), 10_200);
         assert_eq!(parse_mmmmpp("1"), 10_000);
+    }
+
+    #[test]
+    fn to_rpc_added_node_keeps_a_connected_node_and_its_address() {
+        let info = AddedNodeInfo {
+            addednode: address("192.0.2.1:8333"),
+            connected: true,
+            addresses: vec![node_handle::AddedNodeAddress {
+                address: address("192.0.2.1:8333"),
+                connected: "outbound".to_string(),
+            }],
+        };
+
+        let expected = AddedNode {
+            added_node: "192.0.2.1:8333".to_string(),
+            connected: true,
+            addresses: vec![AddedNodeAddress {
+                address: "192.0.2.1:8333".to_string(),
+                connected: "outbound".to_string(),
+            }],
+        };
+        assert_eq!(to_rpc_added_node(info), expected);
+    }
+
+    #[test]
+    fn to_rpc_added_node_keeps_a_disconnected_node_with_no_addresses() {
+        let info = AddedNodeInfo {
+            addednode: address("192.0.2.2:18444"),
+            connected: false,
+            addresses: Vec::new(),
+        };
+
+        let expected = AddedNode {
+            added_node: "192.0.2.2:18444".to_string(),
+            connected: false,
+            addresses: Vec::new(),
+        };
+        assert_eq!(to_rpc_added_node(info), expected);
     }
 }
