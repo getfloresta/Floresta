@@ -1790,6 +1790,32 @@ mod test {
     }
 
     #[test]
+    fn test_rearrange_keeps_active_ban_and_clears_expired_ban() {
+        let mut address_man = AddressMan::new(None, &[]);
+        let addresses = get_addresses_and_random_times();
+        let active_id = addresses[0].id;
+        let expired_id = addresses[1].id;
+        address_man
+            .addresses
+            .extend(addresses.into_iter().map(|addr| (addr.id, addr)));
+
+        let now = AddressMan::time_since_unix();
+        address_man.update_set_state(active_id, AddressState::Banned(now + 86_400));
+        address_man.update_set_state(expired_id, AddressState::Banned(86_400));
+
+        address_man.rearrange_buckets();
+
+        assert!(matches!(
+            address_man.addresses.get(&active_id).unwrap().state,
+            AddressState::Banned(_)
+        ));
+        assert!(matches!(
+            address_man.addresses.get(&expired_id).unwrap().state,
+            AddressState::NeverTried
+        ));
+    }
+
+    #[test]
     fn test_update_service_flags() {
         let mut address_man = AddressMan::new(None, &[]);
         let addresses = get_addresses_and_random_times();

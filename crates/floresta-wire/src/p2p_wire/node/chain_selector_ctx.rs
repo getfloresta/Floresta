@@ -181,9 +181,13 @@ where
                 self.disconnect_and_ban(peer)?;
 
                 let peer = self.peers.get(&peer).unwrap();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
                 self.common.address_man.update_set_state(
                     peer.address.id,
-                    AddressState::Banned(ChainSelector::BAN_TIME),
+                    AddressState::Banned(now + ChainSelector::BAN_TIME),
                 );
             }
         }
@@ -721,11 +725,15 @@ where
     }
 
     fn ban_peers_on_tip(&mut self, tip: BlockHash) -> Result<(), WireError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         for peer in self.common.peers.clone() {
             if self.context.tip_cache.get(&peer.0).copied().eq(&Some(tip)) {
                 self.address_man.update_set_state(
                     peer.1.address.id,
-                    AddressState::Banned(ChainSelector::BAN_TIME),
+                    AddressState::Banned(now + ChainSelector::BAN_TIME),
                 );
                 self.disconnect_and_ban(peer.0)?;
             }

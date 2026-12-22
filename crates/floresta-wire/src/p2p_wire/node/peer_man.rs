@@ -623,7 +623,7 @@ where
                 }
                 PeerStatus::Banned => {
                     self.address_man
-                        .update_set_state(idx, AddressState::Banned(RunningNode::BAN_TIME));
+                        .update_set_state(idx, AddressState::Banned(now + RunningNode::BAN_TIME));
                 }
             }
         }
