@@ -75,6 +75,20 @@ use crate::pruned_utreexo::utxo_data::UtxoData;
 use crate::read_lock;
 use crate::write_lock;
 
+/// Returns the system Unix time in seconds, clamped to the range of `u32`.
+///
+/// Times before the Unix epoch are treated as zero.
+#[cfg(feature = "std")]
+fn current_unix_time() -> u32 {
+    extern crate std;
+
+    let seconds = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_secs(),
+        Err(_) => 0,
+    };
+    u32::try_from(seconds).unwrap_or(u32::MAX)
+}
+
 /// Trait for components that need to receive notifications about new blocks.
 pub trait BlockConsumer: Sync + Send + 'static {
     /// Return true if this consumer wants the set of spent UTXOs.
