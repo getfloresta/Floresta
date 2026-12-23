@@ -169,8 +169,20 @@ where
         headers: Vec<Header>,
     ) -> Result<(), WireError> {
         if headers.is_empty() {
+            self.inflight.remove(&InflightRequests::Headers);
             self.empty_headers_message(peer).await?;
             return Ok(());
+        }
+
+        // A reply to our `getheaders` starts after a block of our locator, so we know the
+        // parent of its first header. If we don't, this is a block announcement from a peer
+        // that is ahead of us, and the reply to our `getheaders` is still on its way.
+        let is_announcement = self
+            .chain
+            .get_block_header(&headers[0].prev_blockhash)
+            .is_err();
+        if !is_announcement {
+            self.inflight.remove(&InflightRequests::Headers);
         }
 
         info!(
@@ -191,6 +203,11 @@ where
                     AddressState::Banned(ChainSelector::BAN_TIME),
                 );
             }
+        }
+
+        // The announcement doesn't tell us whether the download is over, the reply will
+        if is_announcement {
+            return Ok(());
         }
 
         let last = headers.last().unwrap().block_hash();
@@ -1043,7 +1060,6 @@ where
 
         match unhandled {
             PeerMessages::Headers(headers) => {
-                self.inflight.remove(&InflightRequests::Headers);
                 return self.handle_headers(peer, headers).await;
             }
 
@@ -1157,6 +1173,51 @@ mod tests {
             .count();
         assert_eq!(get_headers, 1);
         assert_eq!(node.context.state, ChainSelectorState::Done);
+        assert_eq!(
+            node.chain.get_best_block().unwrap().1,
+            headers.last().unwrap().block_hash()
+        );
+    }
+
+    #[tokio::test]
+    // A peer that is ahead of us may announce its new tip while our `getheaders` is in flight.
+    // We can't connect that header, and it says nothing about whether the download is over.
+    async fn test_announcement_does_not_end_download() {
+        let headers = signet_headers();
+        let peer = PeerData::new(Vec::new(), HashMap::new(), HashMap::new());
+        let datadir = format!("./tmp-db/{}.chain_selector", rand::random::<u32>());
+        let args = SetupNodeArgs::new(vec![peer], false, Network::Signet, datadir, 0);
+        let mut node = setup_node::<ChainSelector>(args);
+
+        let ready = node.node_rx.recv().await.unwrap();
+        node.handle_notification(ready).await.unwrap();
+        let (sender, mut requests) = unbounded_channel();
+        node.peers.get_mut(&0).unwrap().channel = sender;
+        node.context.state = ChainSelectorState::DownloadingHeaders;
+
+        receive_headers(&mut node, &headers[1..=MAX_HEADERS_RESULTS]).await;
+        let Ok(NodeRequest::GetHeaders(_)) = requests.try_recv() else {
+            panic!("a full batch should be followed by a getheaders");
+        };
+
+        // The peer announces a block whose parent we don't have yet
+        receive_headers(&mut node, std::slice::from_ref(&headers[2010])).await;
+
+        assert_eq!(node.context.state, ChainSelectorState::DownloadingHeaders);
+        assert!(node.inflight.contains_key(&InflightRequests::Headers));
+        let get_headers = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter(|req| matches!(req, NodeRequest::GetHeaders(_)))
+            .count();
+        assert_eq!(get_headers, 0);
+
+        // The reply then arrives, and it is the one that ends the download
+        receive_headers(&mut node, &headers[MAX_HEADERS_RESULTS + 1..]).await;
+
+        assert!(matches!(
+            node.context.state,
+            ChainSelectorState::LookingForForks(_)
+        ));
+        assert!(!node.inflight.contains_key(&InflightRequests::Headers));
         assert_eq!(
             node.chain.get_best_block().unwrap().1,
             headers.last().unwrap().block_hash()
