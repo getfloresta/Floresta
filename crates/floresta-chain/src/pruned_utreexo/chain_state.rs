@@ -37,6 +37,7 @@ use bitcoin::Transaction;
 use bitcoin::Txid;
 use bitcoin::Work;
 use bitcoin::block::Header as BlockHeader;
+use bitcoin::block::ValidationError;
 use bitcoin::blockdata::constants::DIFFCHANGE_INTERVAL;
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::hashes::Hash;
@@ -115,7 +116,9 @@ impl BlockConsumer for Channel<(Block, u32, HashMap<OutPoint, UtxoData>)> {
         height: u32,
         spent_utxos: Option<&HashMap<OutPoint, UtxoData>>,
     ) {
-        let spent_utxos = spent_utxos.expect("Safe to unwrap because wants_spent_utxos()");
+        let Some(spent_utxos) = spent_utxos else {
+            return;
+        };
         self.send((block.to_owned(), height, spent_utxos.to_owned()));
     }
 }
@@ -195,7 +198,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         height: u32,
     ) -> Result<(), BlockchainError> {
         for (offset, &header) in headers.iter().enumerate() {
-            let disk_height = height + offset as u32;
+            let disk_height = height.saturating_add(offset as u32);
             let disk_header = DiskBlockHeader::FullyValid(header, disk_height);
             let hash = disk_header.block_hash();
 
@@ -226,15 +229,23 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
     fn validate_header(&self, block_header: &BlockHeader) -> Result<BlockHash, BlockchainError> {
         // As in Core, the header's own proof of work comes first: it is the cheap check, and the
         // ones below read the chain.
-        let block_hash = block_header
-            .validate_pow(block_header.target())
-            .map_err(|_| BlockValidationErrors::NotEnoughPow)?;
+        let block_hash = match block_header.validate_pow(block_header.target()) {
+            Ok(hash) => hash,
+            Err(ValidationError::BadProofOfWork) => {
+                return Err(BlockValidationErrors::NotEnoughPow.into());
+            }
+            #[allow(
+                clippy::wildcard_enum_match_arm,
+                reason = "INVARIANT: `ValidationError` is non-exhaustive, and `BadTarget` can't happen as we check against the header's own target"
+            )]
+            Err(_) => return Err(BlockValidationErrors::NotEnoughPow.into()),
+        };
 
         let prev_block = self.get_disk_block_header(&block_header.prev_blockhash)?;
         let height = prev_block
             .height()
             .ok_or(BlockValidationErrors::BlockExtendsAnOrphanChain)?
-            + 1;
+            .saturating_add(1);
 
         // Like Core's `bad-diffbits`, the compact bits must match exactly: a harder target
         // than the required one is invalid too.
@@ -283,7 +294,13 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         let mut work = self.get_work(fork_point)?;
 
         while header.block_hash() != fork_point {
-            work = work + header.work();
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "INVARIANT: the total work of a chain is far below the 256-bit limit of `Work`"
+            )]
+            {
+                work = work + header.work();
+            }
             header = *self.get_ancestor(&header)?;
         }
 
@@ -304,8 +321,10 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         let mut total_chainwork = Work::from_be_bytes([0u8; 32]);
         for epoch_start_height in (0..=block_height).step_by(2016) {
             // Calculate the number of blocks in this epoch
-            let epoch_end_height = min(epoch_start_height + 2015, block_height);
-            let blocks_in_epoch = epoch_end_height - epoch_start_height + 1;
+            let epoch_end_height = min(epoch_start_height.saturating_add(2015), block_height);
+            let blocks_in_epoch = epoch_end_height
+                .saturating_sub(epoch_start_height)
+                .saturating_add(1);
 
             // Get the block hash and header at the start of the epoch
             let epoch_block_hash = self.get_block_hash(epoch_start_height)?;
@@ -344,10 +363,10 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
     fn get_chain_depth(&self, branch_tip: &BlockHeader) -> Result<u32, BlockchainError> {
         let mut header = *branch_tip;
 
-        let mut counter = 0;
+        let mut counter: u32 = 0;
         while !self.is_genesis(&header) {
             header = *self.get_ancestor(&header)?;
-            counter += 1;
+            counter = counter.saturating_add(1);
         }
 
         Ok(counter)
@@ -369,7 +388,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
             self.update_header_and_index(&disk_header, hash, height)?;
 
             header = self.get_ancestor(&header)?;
-            height -= 1;
+            height = height.saturating_sub(1);
         }
 
         Ok(())
@@ -389,7 +408,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
             self.update_header(&DiskBlockHeader::InFork(header, height))?;
 
             header = *self.get_ancestor(&header)?;
-            height -= 1;
+            height = height.saturating_sub(1);
         }
 
         Ok(())
@@ -594,7 +613,10 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
 
         let parent_height = self.get_ancestor(&branch_tip)?.try_height()?;
 
-        self.update_header(&DiskBlockHeader::InFork(branch_tip, parent_height + 1))?;
+        self.update_header(&DiskBlockHeader::InFork(
+            branch_tip,
+            parent_height.saturating_add(1),
+        ))?;
 
         Ok(())
     }
@@ -665,21 +687,20 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         }
     }
 
-    fn new(mut chainstore: PersistedState, network: Network, assume_valid: AssumeValidArg) -> Self {
+    fn new(
+        mut chainstore: PersistedState,
+        network: Network,
+        assume_valid: AssumeValidArg,
+    ) -> Result<Self, BlockchainError> {
         let parameters = network.into();
         let genesis = genesis_block(&parameters);
 
-        chainstore
-            .save_header(&DiskBlockHeader::FullyValid(genesis.header, 0))
-            .expect("Error while saving genesis");
-
-        chainstore
-            .update_block_index(0, genesis.block_hash())
-            .expect("Error updating index");
+        chainstore.save_header(&DiskBlockHeader::FullyValid(genesis.header, 0))?;
+        chainstore.update_block_index(0, genesis.block_hash())?;
 
         let assume_valid = ChainParams::get_assume_valid(network, assume_valid);
 
-        Self {
+        Ok(Self {
             inner: RwLock::new(ChainStateInner {
                 chainstore,
                 acc: Stump::new(),
@@ -695,7 +716,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
                 consensus: Consensus { parameters },
                 assume_valid,
             }),
-        }
+        })
     }
 
     /// Fetches a `DiskBlockHeader` from the chain store given its block hash. Returns an error if
@@ -733,7 +754,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
     /// them
     fn reindex_chain(&self) -> Result<(), BlockchainError> {
         // Figure out what's the best chain we have
-        let best_chain = self.find_best_chain();
+        let best_chain = self.find_best_chain()?;
 
         // This is what we've found as the best chain, now let's figure out
         // what is the most recent accumulator we have
@@ -760,7 +781,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         if let Some((last_acc_height, acc)) = found {
             // If the last acc height is lower than the validation index height, roll back our
             // database state
-            for height in (last_acc_height + 1)..=validation_index_height {
+            for height in last_acc_height.saturating_add(1)..=validation_index_height {
                 let header = self.get_header_by_height(height)?;
                 self.update_header(&DiskBlockHeader::HeadersOnly(*header, height))?;
             }
@@ -786,46 +807,52 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
 
     /// Reconstructs the `BestChain` data based on the database indexes and headers. This is useful
     /// to recover from an invalid state or data corruption
-    fn find_best_chain(&self) -> BestChain {
+    fn find_best_chain(&self) -> Result<BestChain, BlockchainError> {
         let get_disk_block_hash =
             |height: u32| -> Result<Option<BlockHash>, PersistedState::Error> {
                 read_lock!(self).chainstore.get_block_hash(height)
             };
 
-        let mut best_block = get_disk_block_hash(0)
-            // TODO: handle possible Err
-            .expect("TODO handle chainstore error")
-            .expect("expected genesis block, found None");
+        let mut best_block = get_disk_block_hash(0)?.ok_or(BlockchainError::ChainNotInitialized)?;
 
         let mut depth = 0;
         let mut validation_index = best_block;
-        let mut next_height = depth + 1;
+        let mut next_height: u32 = 1;
 
         // Iteratively fetch the disk header given the next height
-        while let Ok(Some(block_hash)) = get_disk_block_hash(next_height) {
-            match self.get_disk_block_header(&block_hash) {
-                Ok(DiskBlockHeader::FullyValid(_, height)) => {
-                    assert_eq!(height, next_height);
-                    validation_index = block_hash;
-                }
+        while let Some(block_hash) = get_disk_block_hash(next_height)? {
+            let (height, fully_valid) = match self.get_disk_block_header(&block_hash) {
+                Ok(DiskBlockHeader::FullyValid(_, height)) => (height, true),
                 Ok(DiskBlockHeader::HeadersOnly(_, height))
-                | Ok(DiskBlockHeader::AssumedValid(_, height)) => {
-                    assert_eq!(height, next_height);
-                }
-                _ => break,
+                | Ok(DiskBlockHeader::AssumedValid(_, height)) => (height, false),
+                Ok(DiskBlockHeader::Orphan(_))
+                | Ok(DiskBlockHeader::InFork(_, _))
+                | Ok(DiskBlockHeader::InvalidChain(_)) => break,
+                Err(e @ BlockchainError::Database(_)) => return Err(e),
+                Err(_) => break,
+            };
+
+            if height != next_height {
+                return Err(BlockchainError::InvalidTip(format(format_args!(
+                    "Height mismatch at index {next_height}: got {height}"
+                ))));
+            }
+
+            if fully_valid {
+                validation_index = block_hash;
             }
 
             best_block = block_hash;
             depth = next_height;
-            next_height += 1;
+            next_height = next_height.saturating_add(1);
         }
 
-        BestChain {
+        Ok(BestChain {
             best_block,
             depth,
             validation_index,
             alternative_tips: Vec::new(),
-        }
+        })
     }
 
     fn load_chain_state(
@@ -891,7 +918,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         if chainstore.load_height()?.is_some() {
             return Self::load_chain_state(chainstore, network, assume_valid);
         }
-        Ok(Self::new(chainstore, network, assume_valid))
+        Self::new(chainstore, network, assume_valid)
     }
 
     /// Checks whether our database got a file-level corruption, and if so, reindex.
@@ -948,7 +975,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         }
 
         // make sure we don't have valid blocks that are after our validation index
-        let next_height = validation_index + 1;
+        let next_height = validation_index.saturating_add(1);
         if next_height > best_height {
             // We don't have a next block, so we are good
             return Ok(());
@@ -975,7 +1002,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         };
 
         let mut acc = acc.as_slice();
-        Stump::deserialize(&mut acc).map_err(BlockchainError::AccumulatorError)
+        Ok(Stump::deserialize(&mut acc)?)
     }
 
     fn update_view(
@@ -1048,9 +1075,9 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
 
             // Special testnet rule, if a block takes more than 20 minutes to mine, we can
             // mine a block with diff 1
-            if u64::from(last_block.time) + params.params.pow_target_spacing * 2
-                < u64::from(next_header.time)
-            {
+            let min_difficulty_deadline = u64::from(last_block.time)
+                .saturating_add(params.params.pow_target_spacing.saturating_mul(2));
+            if min_difficulty_deadline < u64::from(next_header.time) {
                 return Ok(params.params.max_attainable_target);
             }
 
@@ -1058,10 +1085,10 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
             // stopping at the last retarget block
             let min_difficulty_bits = params.params.max_attainable_target.to_compact_lossy();
             let mut header = *last_block;
-            let mut height = next_height - 1;
+            let mut height = next_height.saturating_sub(1);
             while height % 2016 != 0 && header.bits == min_difficulty_bits {
                 header = *self.get_disk_block_header(&header.prev_blockhash)?;
-                height -= 1;
+                height = height.saturating_sub(1);
             }
 
             return Ok(header.target());
@@ -1071,10 +1098,11 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         if !params.params.no_pow_retargeting {
             // Core reads both ends of the epoch from the new header's own ancestors
             // (`pindexLast->GetAncestor`), and the parent may be on a fork.
+            debug_assert!(next_height >= DIFFCHANGE_INTERVAL);
             let first_block = self.get_ancestor_at_height(
                 last_block,
-                next_height - 1,
-                next_height - DIFFCHANGE_INTERVAL,
+                next_height.saturating_sub(1),
+                next_height.saturating_sub(DIFFCHANGE_INTERVAL),
             )?;
 
             let target =
@@ -1119,7 +1147,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         // Difficulty adjustment window
         let window = params.params.miner_confirmation_window;
 
-        if !params.enforce_bip94 || height % window != 0 {
+        if !params.enforce_bip94 || height.checked_rem(window) != Some(0) {
             return Ok(());
         }
 
@@ -1257,22 +1285,22 @@ impl<PersistedState: ChainStore> BlockchainInterface for ChainState<PersistedSta
         let mut index = height;
         let mut current_height = height;
         let mut current_header = self.get_disk_block_header(&tip)?;
-        let mut step = 1;
+        let mut step: u32 = 1;
 
         while index > 0 {
             while current_height > index {
                 current_header = self.get_ancestor(&current_header)?;
-                current_height -= 1;
+                current_height = current_height.saturating_sub(1);
             }
 
             if hashes.len() >= 10 {
-                step *= 2;
+                step = step.saturating_mul(2);
             }
 
             hashes.push(current_header.block_hash());
 
             if index > step {
-                index -= step;
+                index = index.saturating_sub(step);
             } else {
                 break;
             }
@@ -1324,7 +1352,7 @@ impl<PersistedState: ChainStore> BlockchainInterface for ChainState<PersistedSta
     }
 
     fn get_tx(&self, _txid: &Txid) -> Result<Option<Transaction>, Self::Error> {
-        unimplemented!("This chainstate doesn't hold any tx")
+        Err(BlockchainError::Unsupported)
     }
 
     fn get_height(&self) -> Result<u32, Self::Error> {
@@ -1344,7 +1372,7 @@ impl<PersistedState: ChainStore> BlockchainInterface for ChainState<PersistedSta
     }
 
     fn get_block(&self, _hash: &BlockHash) -> Result<Block, Self::Error> {
-        unimplemented!("This chainstate doesn't hold full blocks")
+        Err(BlockchainError::Unsupported)
     }
 
     fn get_best_block(&self) -> Result<(u32, BlockHash), Self::Error> {
@@ -1368,15 +1396,15 @@ impl<PersistedState: ChainStore> BlockchainInterface for ChainState<PersistedSta
     fn get_block_locator(&self) -> Result<Vec<BlockHash>, BlockchainError> {
         let top_height = self.get_height()?;
         let mut indexes = Vec::new();
-        let mut step = 1;
+        let mut step: u32 = 1;
         let mut index = top_height;
         while index > 0 {
             if indexes.len() >= 10 {
-                step *= 2;
+                step = step.saturating_mul(2);
             }
             indexes.push(index);
             if index > step {
-                index -= step;
+                index = index.saturating_sub(step);
             } else {
                 break;
             }
@@ -1406,7 +1434,7 @@ impl<PersistedState: ChainStore> BlockchainInterface for ChainState<PersistedSta
         let chain_params = self.chain_params();
         let current_height = self.get_disk_block_header(&block)?.try_height()?;
 
-        Ok(height + chain_params.coinbase_maturity <= current_height)
+        Ok(height.saturating_add(chain_params.coinbase_maturity) <= current_height)
     }
 
     fn ibd_state(&self) -> IBDState {
@@ -1476,6 +1504,11 @@ impl<PersistedState: ChainStore> UpdatableChainstate for ChainState<PersistedSta
         let height = self.get_disk_block_header(&block)?.try_height()?;
         let current_height = self.get_height()?;
 
+        // Refuse the genesis before marking anything as invalid
+        let prev_height = height.checked_sub(1).ok_or(BlockchainError::InvalidTip(
+            "Cannot invalidate the genesis block".to_string(),
+        ))?;
+
         // Mark all blocks after this one as invalid
         for h in height..=current_height {
             let hash = self.get_block_hash(h)?;
@@ -1488,7 +1521,7 @@ impl<PersistedState: ChainStore> UpdatableChainstate for ChainState<PersistedSta
         self.update_tip(
             self.get_ancestor(&self.get_block_header(&block)?)?
                 .block_hash(),
-            height - 1,
+            prev_height,
         );
         Ok(())
     }
@@ -1542,7 +1575,7 @@ impl<PersistedState: ChainStore> UpdatableChainstate for ChainState<PersistedSta
                 // the next one after the validation index. If not, we would be trying to
                 // connect a block where our accumulator isn't the right one. So the proof will
                 // always be invalid.
-                if height != validation_index + 1 {
+                if height != validation_index.saturating_add(1) {
                     Err(BlockValidationErrors::BlockDoesntExtendTip)?;
                 }
 
@@ -1582,10 +1615,6 @@ impl<PersistedState: ChainStore> UpdatableChainstate for ChainState<PersistedSta
         Ok(height)
     }
 
-    fn handle_transaction(&self) -> Result<(), BlockchainError> {
-        unimplemented!("This chain_state has no mempool")
-    }
-
     fn flush(&self) -> Result<(), BlockchainError> {
         let mut inner = write_lock!(self);
         let best_block = inner.best_block.clone();
@@ -1621,7 +1650,7 @@ impl<PersistedState: ChainStore> UpdatableChainstate for ChainState<PersistedSta
 
         // Update our current tip
         if header.prev_blockhash == best_block.1 {
-            let height = best_block.0 + 1;
+            let height = best_block.0.saturating_add(1);
             trace!("Header builds on top of our best chain");
 
             write_lock!(self).best_block.new_block(block_hash, height);
@@ -1650,14 +1679,10 @@ impl<PersistedState: ChainStore> UpdatableChainstate for ChainState<PersistedSta
     ) -> Result<super::partial_chain::PartialChainState, BlockchainError> {
         let blocks = (0..=final_height)
             .map(|height| {
-                let hash = self
-                    .get_block_hash(height)
-                    .expect("Block should be present");
-                *self
-                    .get_disk_block_header(&hash)
-                    .expect("Block should be present")
+                let hash = self.get_block_hash(height)?;
+                Ok(*self.get_disk_block_header(&hash)?)
             })
-            .collect();
+            .collect::<Result<Vec<_>, BlockchainError>>()?;
 
         let inner = PartialChainStateInner {
             error: None,
@@ -1714,6 +1739,14 @@ macro_rules! write_lock {
 }
 
 #[cfg(all(test, feature = "flat-chainstore"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::wildcard_enum_match_arm
+)]
 mod test {
     use std::format;
     use std::fs::File;
@@ -1732,6 +1765,7 @@ mod test {
     use bitcoin::Sequence;
     use bitcoin::Transaction;
     use bitcoin::TxMerkleNode;
+    use bitcoin::Txid;
     use bitcoin::Work;
     use bitcoin::absolute::LockTime;
     use bitcoin::block::Header as BlockHeader;
@@ -1759,8 +1793,10 @@ mod test {
     use super::DiskBlockHeader;
     use super::UpdatableChainstate;
     use crate::AssumeValidArg;
+    use crate::BestChain;
     use crate::BlockchainError;
     use crate::ChainStore;
+    use crate::ChainstoreError;
     use crate::CompactLeafData;
     use crate::FlatChainStore;
     use crate::FlatChainStoreConfig;
@@ -3044,7 +3080,7 @@ mod test {
         assert_eq!(*chain.get_header_by_height(1).unwrap(), headers[0]);
 
         // find_best_chain
-        assert_eq!(chain.find_best_chain().depth, 2015);
+        assert_eq!(chain.find_best_chain().unwrap().depth, 2015);
 
         // get_block_locator_for_tip
         assert!(
@@ -3119,7 +3155,8 @@ mod test {
             })
             .unwrap();
 
-        let chainstate = ChainState::new(chainstore, Network::Bitcoin, AssumeValidArg::Disabled);
+        let chainstate =
+            ChainState::new(chainstore, Network::Bitcoin, AssumeValidArg::Disabled).unwrap();
         let header = headers[headers.len() - 1];
         let fork = headers[headers.len() / 2];
 
@@ -3551,5 +3588,236 @@ mod test {
                 "block {height} must stay `HeadersOnly`, but is stored as {header:?}",
             );
         }
+    }
+
+    #[test]
+    fn propagates_block_not_present() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+        let missing = BlockHash::all_zeros();
+        let err = chain.get_block_header(&missing).unwrap_err();
+        assert!(matches!(err, BlockchainError::BlockNotPresent));
+    }
+
+    /// An in-memory `ChainStore` whose writes can be made to fail
+    #[derive(Default)]
+    struct MemoryStore {
+        headers: HashMap<BlockHash, DiskBlockHeader>,
+        index: HashMap<u32, BlockHash>,
+        fail_writes: bool,
+        fail_index_reads: bool,
+        fail_header_reads: bool,
+    }
+
+    impl MemoryStore {
+        fn write_result(&self) -> Result<(), ChainstoreError> {
+            if self.fail_writes {
+                return Err(ChainstoreError::Other("write failed".to_string()));
+            }
+
+            Ok(())
+        }
+    }
+
+    impl ChainStore for MemoryStore {
+        type Error = ChainstoreError;
+
+        fn save_roots_for_block(
+            &mut self,
+            _roots: Vec<u8>,
+            _height: u32,
+        ) -> Result<(), Self::Error> {
+            self.write_result()
+        }
+
+        fn load_roots_for_block(&mut self, _height: u32) -> Result<Option<Vec<u8>>, Self::Error> {
+            Ok(None)
+        }
+
+        fn load_height(&self) -> Result<Option<BestChain>, Self::Error> {
+            Ok(None)
+        }
+
+        fn save_height(&mut self, _height: &BestChain) -> Result<(), Self::Error> {
+            self.write_result()
+        }
+
+        fn get_header(
+            &self,
+            block_hash: &BlockHash,
+        ) -> Result<Option<DiskBlockHeader>, Self::Error> {
+            if self.fail_header_reads {
+                return Err(ChainstoreError::Other("read failed".to_string()));
+            }
+
+            Ok(self.headers.get(block_hash).copied())
+        }
+
+        fn get_header_by_height(
+            &self,
+            height: u32,
+        ) -> Result<Option<DiskBlockHeader>, Self::Error> {
+            Ok(self
+                .index
+                .get(&height)
+                .and_then(|hash| self.headers.get(hash))
+                .copied())
+        }
+
+        fn save_header(&mut self, header: &DiskBlockHeader) -> Result<(), Self::Error> {
+            self.write_result()?;
+            self.headers.insert(header.block_hash(), *header);
+            Ok(())
+        }
+
+        fn get_block_hash(&self, height: u32) -> Result<Option<BlockHash>, Self::Error> {
+            if self.fail_index_reads && height > 0 {
+                return Err(ChainstoreError::Other("read failed".to_string()));
+            }
+
+            Ok(self.index.get(&height).copied())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.write_result()
+        }
+
+        fn update_block_index(&mut self, height: u32, hash: BlockHash) -> Result<(), Self::Error> {
+            self.write_result()?;
+            self.index.insert(height, hash);
+            Ok(())
+        }
+
+        fn check_integrity(&self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn size_on_disk(&self) -> Result<u64, Self::Error> {
+            Ok(0)
+        }
+    }
+
+    fn memory_chain() -> ChainState<MemoryStore> {
+        let store = MemoryStore::default();
+        ChainState::new(store, Network::Regtest, AssumeValidArg::Disabled).unwrap()
+    }
+
+    /// Indexes a child of the genesis at height 1, with `height` as the height on its header
+    fn add_child_of_genesis(chain: &ChainState<MemoryStore>, height: u32) -> BlockHeader {
+        let genesis = genesis_block(Network::Regtest).header;
+        let child = mined_regtest_child_of(&genesis, 1);
+
+        let mut inner = write_lock!(chain);
+        let header = DiskBlockHeader::HeadersOnly(child, height);
+        inner.chainstore.save_header(&header).unwrap();
+        inner
+            .chainstore
+            .update_block_index(1, child.block_hash())
+            .unwrap();
+
+        child
+    }
+
+    #[test]
+    fn propagates_unsupported_get_tx() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+        let err = chain.get_tx(&Txid::all_zeros()).unwrap_err();
+        assert!(matches!(err, BlockchainError::Unsupported));
+    }
+
+    #[test]
+    fn propagates_unsupported_get_block() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+        let err = chain.get_block(&BlockHash::all_zeros()).unwrap_err();
+        assert!(matches!(err, BlockchainError::Unsupported));
+    }
+
+    #[test]
+    fn propagates_unsupported_handle_transaction() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+        let err = chain.handle_transaction().unwrap_err();
+        assert!(matches!(err, BlockchainError::Unsupported));
+    }
+
+    #[test]
+    fn new_propagates_a_failing_store() {
+        let store = MemoryStore {
+            fail_writes: true,
+            ..Default::default()
+        };
+
+        let chain = ChainState::new(store, Network::Regtest, AssumeValidArg::Disabled);
+        assert!(matches!(chain, Err(BlockchainError::Database(_))));
+    }
+
+    #[test]
+    fn find_best_chain_needs_the_genesis_block() {
+        let chain = memory_chain();
+        write_lock!(chain).chainstore.index.clear();
+
+        let err = chain.find_best_chain().unwrap_err();
+        assert!(matches!(err, BlockchainError::ChainNotInitialized));
+    }
+
+    #[test]
+    fn find_best_chain_rejects_a_height_mismatch() {
+        let chain = memory_chain();
+        add_child_of_genesis(&chain, 5);
+
+        let err = chain.find_best_chain().unwrap_err();
+        assert!(matches!(err, BlockchainError::InvalidTip(_)));
+    }
+
+    #[test]
+    fn find_best_chain_propagates_an_index_read_error() {
+        let chain = memory_chain();
+        write_lock!(chain).chainstore.fail_index_reads = true;
+
+        let err = chain.find_best_chain().unwrap_err();
+        assert!(matches!(err, BlockchainError::Database(_)));
+    }
+
+    #[test]
+    fn find_best_chain_propagates_a_header_read_error() {
+        let chain = memory_chain();
+        add_child_of_genesis(&chain, 1);
+        write_lock!(chain).chainstore.fail_header_reads = true;
+
+        let err = chain.find_best_chain().unwrap_err();
+        assert!(matches!(err, BlockchainError::Database(_)));
+    }
+
+    #[test]
+    fn find_best_chain_follows_the_index() {
+        let chain = memory_chain();
+        let child = add_child_of_genesis(&chain, 1);
+
+        // `HeadersOnly` moves the best block, but not the validation index
+        let best = chain.find_best_chain().unwrap();
+        assert_eq!(best.depth, 1);
+        assert_eq!(best.best_block, child.block_hash());
+        assert_eq!(
+            best.validation_index,
+            genesis_block(Network::Regtest).block_hash()
+        );
+    }
+
+    #[test]
+    fn get_partial_chain_propagates_a_missing_block() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+
+        let partial = chain.get_partial_chain(0, 3, Stump::new());
+        assert!(matches!(partial, Err(BlockchainError::BlockNotPresent)));
+    }
+
+    #[test]
+    fn invalidate_block_refuses_the_genesis_before_touching_the_chain() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+        let genesis = genesis_block(Network::Regtest).block_hash();
+
+        let err = chain.invalidate_block(genesis).unwrap_err();
+        assert!(matches!(err, BlockchainError::InvalidTip(_)));
+
+        let header = chain.get_disk_block_header(&genesis).unwrap();
+        assert!(matches!(header, DiskBlockHeader::FullyValid(_, 0)));
     }
 }

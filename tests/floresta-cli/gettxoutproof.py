@@ -13,7 +13,12 @@ TODO: implicit blockhash while requesting a proof for a cached transaction
 
 import pytest
 
+from test_framework.util import wait_until
+
 # pylint: disable=redefined-outer-name
+
+TX_NOT_FOUND = -32099
+BLOCK_NOT_FOUND = -32098
 
 
 @pytest.fixture(scope="class")
@@ -127,3 +132,32 @@ class TestGetTxOutProof:
             assert resp["body"]["error"]["data"] == txid
 
         log.info("Correctly returned error for duplicated txid.")
+
+    def test_implicit_blockhash_does_not_crash_the_node(self, setup_nodes):
+        """
+        gettxoutproof without a blockhash looks the block up through the chain
+        state, which holds no full blocks. That used to panic the node, now it
+        has to answer with an error and keep serving requests.
+        """
+        log, (florestad, _, _) = setup_nodes
+
+        block_hash = florestad.rpc.get_blockhash(2)
+        txid = florestad.rpc.get_block(block_hash)["tx"][0]
+
+        log.info("Waiting for the wallet to know the transaction...")
+        wait_until(
+            lambda: florestad.rpc.noraise_request("gettxoutproof", [[txid]])["body"][
+                "error"
+            ]["code"]
+            != TX_NOT_FOUND
+        )
+
+        log.info("Requesting a proof without a blockhash...")
+        florestad.rpc.ensure_rpc_call_error(
+            "gettxoutproof",
+            params=[[txid]],
+            expected_rpcerror_code=BLOCK_NOT_FOUND,
+        )
+
+        log.info("Checking the node is still serving requests...")
+        assert florestad.rpc.get_blockhash(2) == block_hash
