@@ -50,12 +50,30 @@ use crate::pruned_utreexo::utxo_data::UtxoData;
 use crate::swift_sync_agg::SipHashKeys;
 use crate::swift_sync_agg::TxidHashMidstate;
 
-/// Maximum permitted future block time in seconds.
+/// Distance from the node's clock to the upper bound of a header time, in seconds.
+///
+/// This is a `u64` so that adding it to a `u32` clock cannot overflow.
 const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
 
-/// A Bitcoin block header timestamp in Unix seconds.
+/// The time of a block header in Unix seconds, an integer in `[0, 2^32 - 1]`.
 ///
-/// Its domain is the set of integers from zero through `u32::MAX`.
+/// # Model
+///
+/// Let `t` be the header time, `m` the median time past (MTP) of its parent, and `n` the
+/// node's clock. The header time is acceptable when it lies in one interval:
+///
+/// ```text
+/// m < t <= n + 7200
+/// ```
+///
+/// The two bounds differ in nature:
+///
+/// - The lower bound, `m < t`, is consensus. The parent fixes `m`, so all nodes agree on the
+///   result and a header that fails is invalid forever. See [`Self::is_too_old`].
+/// - The upper bound, `t <= n + 7200`, is local policy. It depends on `n`, so nodes may disagree
+///   and a header that fails may be accepted later. See [`Self::is_too_new`].
+///
+/// The BIP94 timewarp rule is not part of this model. See [`Consensus::check_bip94_time`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct HeaderTimestamp(u32);
 
@@ -70,12 +88,18 @@ impl HeaderTimestamp {
         self.0
     }
 
-    /// Returns whether the timestamp is at or below its parent's median time past.
+    /// Returns whether the time violates the lower bound: `t <= m`, where `m` is the median time
+    /// past of the parent.
+    ///
+    /// Core rejects these headers with `time-too-old`.
     pub(crate) fn is_too_old(self, previous_mtp: u32) -> bool {
         self.value() <= previous_mtp
     }
 
-    /// Returns whether the timestamp exceeds the node's time by more than two hours.
+    /// Returns whether the time violates the upper bound: `t > n + 7200`, where `n` is the node's
+    /// clock.
+    ///
+    /// Core rejects these headers with `time-too-new`.
     pub(crate) fn is_too_new(self, now: u32) -> bool {
         u64::from(self.value()) > u64::from(now) + MAX_FUTURE_BLOCK_TIME
     }

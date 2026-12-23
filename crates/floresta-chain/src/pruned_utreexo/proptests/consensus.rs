@@ -1,7 +1,41 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Properties of the block header time rules: a header is acceptable when
-//! `MTP(parent) < time <= now + 2h`.
+//! Rules for the header time bounds modeled by [`HeaderTimestamp`].
+//!
+//! For a header time `t`, a parent median time past `m` and a clock `n`, the lower bound is `m`
+//! (exclusive) and the upper bound is `n + 7200` (inclusive):
+//!
+//! ```text
+//! too_old(t, m)  <=>  t <= m           (violates the lower bound)
+//! too_new(t, n)  <=>  t > n + 7200     (violates the upper bound)
+//! ```
+//!
+//! # Rules
+//!
+//! 1. The lower bound is exclusive: `too_old(m, m)` and `!too_old(m + 1, m)`.
+//! 2. The upper bound is inclusive: `!too_new(n + 7200, n)` and `too_new(n + 7201, n)`.
+//! 3. The bounds enclose one interval: for `a <= b`, `too_old(b, m)` implies `too_old(a, m)`, and
+//!    `too_new(a, n)` implies `too_new(b, n)`.
+//! 4. The upper bound never decreases as the clock advances: for `n <= n'`, `!too_new(t, n)`
+//!    implies `!too_new(t, n')`.
+//! 5. The lower bound never decreases as the chain grows, if no header violates it.
+//!
+//! # Why these properties characterize the timestamp predicates
+//!
+//! Rules 1 and 3 leave a single choice for `too_old`: every time up to the lower bound is too old,
+//! and every later time is not. Rules 2 and 3 do the same for `too_new` and the upper bound. Where
+//! `m + 1` or `n + 7201` does not fit in a `u32`, the unit tests in `consensus.rs` fix the values,
+//! and rules 3 and 4 extend them to the remaining inputs.
+//!
+//! Rule 5 is a consequence of `too_old`. In a full window of 11 times with median `m`, at least 6
+//! are `>= m`. A new header removes at most one of them and adds a time `> m`, so at least 6 are
+//! still `>= m` and so is the new median. Near genesis the window is shorter and loses no header,
+//! so the same argument holds.
+//!
+//! # Limits
+//!
+//! These tests sample the rules, they do not prove them. They also do not show that the rules
+//! match Bitcoin Core, or that `ChainState` applies them.
 
 use bitcoin::constants::genesis_block;
 use proptest::collection::vec;
@@ -35,34 +69,24 @@ fn median_time_past(times: &[u32]) -> u32 {
 }
 
 proptest! {
-    /// The lower end is exclusive: the MTP itself is too old, one second later is not.
+    /// Rule 1. The lower bound is exclusive: the MTP itself is too old, one second later is not.
     #[test]
-    fn mtp_is_the_last_time_too_old(mtp in 0..u32::MAX) {
+    fn lower_bound_is_exclusive(mtp in 0..u32::MAX) {
         prop_assert!(HeaderTimestamp::new(mtp).is_too_old(mtp));
         prop_assert!(!HeaderTimestamp::new(mtp + 1).is_too_old(mtp));
     }
 
-    /// The upper end is inclusive: exactly two hours ahead is allowed, one second more is not.
+    /// Rule 2. The upper bound is inclusive: two hours ahead is allowed, one second more is not.
     #[test]
-    fn two_hours_ahead_is_the_last_time_allowed(now in 0..=u32::MAX - 7_201) {
+    fn upper_bound_is_inclusive(now in 0..=u32::MAX - 7_201) {
         prop_assert!(!HeaderTimestamp::new(now + 7_200).is_too_new(now));
         prop_assert!(HeaderTimestamp::new(now + 7_201).is_too_new(now));
     }
 
-    /// A header that is not too new stays that way as the clock advances.
+    /// Rule 3. The bounds enclose one interval: every time before a too old one is too old, and
+    /// every time after a too new one is too new.
     #[test]
-    fn advancing_the_clock_never_makes_a_header_too_new(
-        time in seconds(),
-        a in seconds(),
-        b in seconds(),
-    ) {
-        let time = HeaderTimestamp::new(time);
-        prop_assert!(time.is_too_new(a.min(b)) || !time.is_too_new(a.max(b)));
-    }
-
-    /// If a time is too old, so is every earlier one. If it is too new, so is every later one.
-    #[test]
-    fn acceptable_times_form_one_interval(
+    fn bounds_enclose_one_interval(
         a in seconds(),
         b in seconds(),
         mtp in seconds(),
@@ -75,9 +99,20 @@ proptest! {
         prop_assert!(!earlier.is_too_new(now) || later.is_too_new(now));
     }
 
-    /// Accepting only headers that are not too old means the MTP never decreases.
+    /// Rule 4. The upper bound never decreases as the clock advances.
     #[test]
-    fn mtp_never_decreases(first in 0u32..100, candidates in vec(0u32..100, 1..60)) {
+    fn upper_bound_never_decreases(
+        time in seconds(),
+        a in seconds(),
+        b in seconds(),
+    ) {
+        let time = HeaderTimestamp::new(time);
+        prop_assert!(time.is_too_new(a.min(b)) || !time.is_too_new(a.max(b)));
+    }
+
+    /// Rule 5. The lower bound, the MTP, never decreases if no header violates it.
+    #[test]
+    fn lower_bound_never_decreases(first in 0u32..100, candidates in vec(0u32..100, 1..60)) {
         let mut times = vec![first];
         let mut mtp = median_time_past(&times);
 
@@ -93,5 +128,26 @@ proptest! {
             prop_assert!(next >= mtp, "MTP went from {} to {}", mtp, next);
             mtp = next;
         }
+    }
+
+    #[test]
+    fn median_has_the_correct_rank(
+        times in vec(seconds(), 1..60),
+    ) {
+        let window = &times[times.len().saturating_sub(11)..];
+
+        let m = median_time_past(&times);
+        let k = window.len() / 2;
+
+        let below = window.iter()
+            .filter(|&&t| t < m)
+            .count();
+
+        let at_or_below = window.iter()
+            .filter(|&&t| t <= m)
+            .count();
+
+        prop_assert!(below <= k);
+        prop_assert!(at_or_below > k);
     }
 }
