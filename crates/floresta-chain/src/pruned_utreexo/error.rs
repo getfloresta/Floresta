@@ -42,6 +42,13 @@ pub enum BlockchainError {
     /// The block is an orphan or is invalid.
     OrphanOrInvalidBlock,
 
+    /// The header timestamp is more than two hours ahead of the local clock.
+    /// The header may become valid later and can be retried.
+    TimeTooNew,
+
+    /// A clock must be supplied when opening without `std`.
+    ClockRequired,
+
     /// The block failed validation.
     BlockValidation(BlockValidationErrors),
 
@@ -80,6 +87,8 @@ impl Display for BlockchainError {
             Self::BlockNotPresent => write!(f, "The block is not present in the ChainState"),
             Self::OrphanOrInvalidBlock => write!(f, "The block was orphaned or is invalid"),
             Self::BlockValidation(e) => write!(f, "Failed to validate the block: {e}"),
+            Self::TimeTooNew => write!(f, "The header timestamp is too far in the future"),
+            Self::ClockRequired => write!(f, "A Unix clock is required"),
             Self::TransactionError(e) => {
                 write!(f, "The block contains invalid transaction(s): {e}")
             }
@@ -136,6 +145,7 @@ pub enum BlockValidationErrors {
     TooManyCoins,
     NotEnoughPow,
     BadDiffBits,
+    TimeTooOld,
     BadVersion,
     BadMerkleRoot,
     BadWitnessCommitment,
@@ -217,6 +227,12 @@ impl Display for BlockValidationErrors {
             }
             Self::BadDiffBits => {
                 write!(f, "The header's nBits differ from the required difficulty")
+            }
+            Self::TimeTooOld => {
+                write!(
+                    f,
+                    "The header timestamp is not greater than median time past"
+                )
             }
             Self::BadVersion => {
                 write!(f, "The header's version is too old for its height")
