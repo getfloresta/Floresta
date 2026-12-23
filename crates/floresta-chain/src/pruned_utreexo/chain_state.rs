@@ -80,7 +80,7 @@ use crate::write_lock;
 ///
 /// Times before the Unix epoch are treated as zero.
 #[cfg(feature = "std")]
-fn current_unix_time() -> u32 {
+pub(super) fn current_unix_time() -> u32 {
     extern crate std;
 
     let seconds = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
@@ -170,6 +170,7 @@ pub struct ChainStateInner<PersistedState: ChainStore> {
 /// - Interfacing with other components and providing data about the current view of the chain.
 pub struct ChainState<PersistedState: ChainStore> {
     inner: RwLock<ChainStateInner<PersistedState>>,
+    clock: fn() -> u32,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -264,6 +265,10 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         }
 
         self.check_bip94_block(block_header, height)?;
+
+        if HeaderTimestamp::new(block_header.time).is_too_new((self.clock)()) {
+            Err(BlockchainError::TimeTooNew)?;
+        }
 
         // Like Core's `bad-version`: old versions are rejected once their BIP activates
         let min_version =
@@ -685,7 +690,12 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         }
     }
 
-    fn new(mut chainstore: PersistedState, network: Network, assume_valid: AssumeValidArg) -> Self {
+    fn new(
+        mut chainstore: PersistedState,
+        network: Network,
+        assume_valid: AssumeValidArg,
+        clock: fn() -> u32,
+    ) -> Self {
         let parameters = network.into();
         let genesis = genesis_block(&parameters);
 
@@ -715,6 +725,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
                 consensus: Consensus { parameters },
                 assume_valid,
             }),
+            clock,
         }
     }
 
@@ -852,6 +863,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         mut chainstore: PersistedState,
         network: Network,
         assume_valid: AssumeValidArg,
+        clock: fn() -> u32,
     ) -> Result<Self, BlockchainError> {
         let best_block = chainstore
             .load_height()?
@@ -887,6 +899,7 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
 
         let chainstate = Self {
             inner: RwLock::new(inner),
+            clock,
         };
 
         // Check the integrity of our chain
@@ -903,15 +916,42 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
     /// # Errors
     ///
     /// Returns an error if the store cannot be read or if the persisted state is corrupted.
+    /// Without `std`, use [`Self::open_with_clock`] instead.
     pub fn open(
         chainstore: PersistedState,
         network: Network,
         assume_valid: AssumeValidArg,
     ) -> Result<Self, BlockchainError> {
-        if chainstore.load_height()?.is_some() {
-            return Self::load_chain_state(chainstore, network, assume_valid);
+        #[cfg(feature = "std")]
+        {
+            Self::open_with_clock(chainstore, network, assume_valid, current_unix_time)
         }
-        Ok(Self::new(chainstore, network, assume_valid))
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = (chainstore, network, assume_valid);
+            Err(BlockchainError::ClockRequired)
+        }
+    }
+
+    /// Opens a chain state with a caller-provided Unix clock in seconds.
+    ///
+    /// The callback must return the current Unix time, clamped to `u32::MAX` if necessary.
+    /// This constructor is required without `std`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store cannot be read or the persisted state is corrupted.
+    pub fn open_with_clock(
+        chainstore: PersistedState,
+        network: Network,
+        assume_valid: AssumeValidArg,
+        clock: fn() -> u32,
+    ) -> Result<Self, BlockchainError> {
+        if chainstore.load_height()?.is_some() {
+            Self::load_chain_state(chainstore, network, assume_valid, clock)
+        } else {
+            Ok(Self::new(chainstore, network, assume_valid, clock))
+        }
     }
 
     /// Checks whether our database got a file-level corruption, and if so, reindex.
@@ -1699,6 +1739,7 @@ impl<T: ChainStore> TryFrom<ChainStateBuilder<T>> for ChainState<T> {
     type Error = BlockchainBuilderError;
 
     fn try_from(mut builder: ChainStateBuilder<T>) -> Result<Self, Self::Error> {
+        let clock = builder.clock()?;
         let inner = ChainStateInner {
             acc: builder.acc().unwrap_or_default(),
             chainstore: builder.chainstore()?,
@@ -1713,7 +1754,7 @@ impl<T: ChainStore> TryFrom<ChainStateBuilder<T>> for ChainState<T> {
         };
 
         let inner = RwLock::new(inner);
-        Ok(Self { inner })
+        Ok(Self { inner, clock })
     }
 }
 
@@ -3171,7 +3212,12 @@ mod test {
             })
             .unwrap();
 
-        let chainstate = ChainState::new(chainstore, Network::Bitcoin, AssumeValidArg::Disabled);
+        let chainstate = ChainState::new(
+            chainstore,
+            Network::Bitcoin,
+            AssumeValidArg::Disabled,
+            super::current_unix_time,
+        );
         let header = headers[headers.len() - 1];
         let fork = headers[headers.len() / 2];
 

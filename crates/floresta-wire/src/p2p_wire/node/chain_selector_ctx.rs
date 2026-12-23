@@ -55,6 +55,7 @@ use bitcoin::BlockHash;
 use bitcoin::block::Header;
 use bitcoin::network::Network;
 use bitcoin::p2p::ServiceFlags;
+use floresta_chain::BlockchainError;
 use floresta_chain::ChainBackend;
 use floresta_chain::CompactLeafData;
 use floresta_chain::proof_util;
@@ -176,6 +177,15 @@ where
 
         for header in headers.iter() {
             if let Err(e) = self.chain.accept_header(*header) {
+                if matches!(e, BlockchainError::TimeTooNew) {
+                    warn!(
+                        "Deferring future header {} from peer={peer}",
+                        header.block_hash()
+                    );
+                    self.context.tip_cache.insert(peer, header.prev_blockhash);
+                    self.last_tip_update = Instant::now();
+                    return Ok(());
+                }
                 error!("Error while downloading headers from peer={peer} err={e}");
 
                 self.disconnect_and_ban(peer)?;

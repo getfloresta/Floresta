@@ -72,12 +72,12 @@ impl HeaderTimestamp {
 
     /// Returns whether the timestamp is at or below its parent's median time past.
     pub(crate) fn is_too_old(self, previous_mtp: u32) -> bool {
-        self.0 <= previous_mtp
+        self.value() <= previous_mtp
     }
 
     /// Returns whether the timestamp exceeds the node's time by more than two hours.
     pub(crate) fn is_too_new(self, now: u32) -> bool {
-        u64::from(self.0) > u64::from(now) + MAX_FUTURE_BLOCK_TIME
+        u64::from(self.value()) > u64::from(now) + MAX_FUTURE_BLOCK_TIME
     }
 }
 
