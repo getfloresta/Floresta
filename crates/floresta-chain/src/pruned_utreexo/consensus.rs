@@ -50,6 +50,37 @@ use crate::pruned_utreexo::utxo_data::UtxoData;
 use crate::swift_sync_agg::SipHashKeys;
 use crate::swift_sync_agg::TxidHashMidstate;
 
+/// Maximum permitted future block time in seconds.
+const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
+
+/// A Bitcoin block header timestamp in Unix seconds.
+///
+/// Its domain is the set of integers from zero through `u32::MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct HeaderTimestamp(u32);
+
+impl HeaderTimestamp {
+    /// Constructs a block header timestamp.
+    pub(crate) const fn new(time: u32) -> Self {
+        Self(time)
+    }
+
+    /// Returns the timestamp in Unix seconds.
+    pub(crate) const fn value(self) -> u32 {
+        self.0
+    }
+
+    /// Returns whether the timestamp is at or below its parent's median time past.
+    pub(crate) fn is_too_old(self, previous_mtp: u32) -> bool {
+        self.0 <= previous_mtp
+    }
+
+    /// Returns whether the timestamp exceeds the node's time by more than two hours.
+    pub(crate) fn is_too_new(self, now: u32) -> bool {
+        u64::from(self.0) > u64::from(now) + MAX_FUTURE_BLOCK_TIME
+    }
+}
+
 /// Maximum halving count before the subsidy shift exceeds a `u64`.
 const MAX_SUBSIDY_HALVINGS: u32 = u64::BITS;
 
@@ -1196,6 +1227,24 @@ mod tests {
     use crate::test_utils::*;
     use crate::txin;
     use crate::txout;
+
+    #[test]
+    fn header_timestamp_checks_median_time_past() {
+        assert!(HeaderTimestamp::new(0).is_too_old(0));
+        assert!(HeaderTimestamp::new(100).is_too_old(100));
+        assert!(!HeaderTimestamp::new(101).is_too_old(100));
+        assert!(HeaderTimestamp::new(u32::MAX).is_too_old(u32::MAX));
+    }
+
+    #[test]
+    fn header_timestamp_checks_future_limit_without_overflow() {
+        assert_eq!(HeaderTimestamp::new(7_200).value(), 7_200);
+        assert!(!HeaderTimestamp::new(7_200).is_too_new(0));
+        assert!(HeaderTimestamp::new(7_201).is_too_new(0));
+        assert!(HeaderTimestamp::new(u32::MAX).is_too_new(u32::MAX - 7_201));
+        assert!(!HeaderTimestamp::new(u32::MAX).is_too_new(u32::MAX - 7_200));
+        assert!(!HeaderTimestamp::new(u32::MAX).is_too_new(u32::MAX));
+    }
 
     fn same_block_spend_fixture() -> (Vec<Transaction>, HashMap<OutPoint, UtxoData>) {
         let proof_outpoint = dummy_outpoint();
@@ -2728,3 +2777,7 @@ mod tests {
         assert_eq!(consensus.max_supply_at_height(u32::MAX - 1), max_coins);
     }
 }
+
+#[cfg(all(test, feature = "proptests"))]
+#[path = "../../proptests/pruned_utreexo/consensus.rs"]
+mod timestamp_properties;
