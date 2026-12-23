@@ -603,3 +603,41 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod add_peer_address_tests {
+    use super::*;
+    use crate::json_rpc::test_harness::FakeNode;
+    use crate::json_rpc::test_harness::rpc_server;
+    use crate::json_rpc::test_harness::test_datadir;
+
+    async fn add_peer_address(test_name: &str, added: bool) -> Result<Value> {
+        let dir = test_datadir(test_name);
+        let node = FakeNode::adding_peer_addresses(added).start();
+        let request = RpcRequest {
+            jsonrpc: Some("2.0".into()),
+            method: "addpeeraddress".into(),
+            params: Some(json!(["1.2.3.4", 8333])),
+            id: json!(1),
+        };
+
+        handle_json_rpc_request(request, rpc_server(&dir, node)).await
+    }
+
+    #[tokio::test]
+    async fn reports_success_when_the_node_adds_the_address() {
+        let res = add_peer_address("addpeeraddress-added", true).await;
+
+        assert_eq!(res.unwrap(), json!({ "success": true }));
+    }
+
+    #[tokio::test]
+    async fn reports_core_error_when_the_node_refuses_the_address() {
+        let res = add_peer_address("addpeeraddress-refused", false).await;
+
+        assert_eq!(
+            res.unwrap(),
+            json!({ "success": false, "error": "failed-adding-to-new" })
+        );
+    }
+}
