@@ -2657,6 +2657,41 @@ mod test {
     }
 
     #[test]
+    fn accept_header_applies_the_future_limit_to_its_clock() {
+        // Regtest genesis time. The header below is 600 seconds later.
+        const GENESIS_TIME: u32 = 1_296_688_602;
+        const LIMIT: u32 = GENESIS_TIME + 600 - 7_200;
+
+        let open_at = |clock: fn() -> u32| {
+            let mut config =
+                FlatChainStoreConfig::new(format!("./tmp-db/{}/", rand::random::<u64>()));
+            config.block_index_size = Some(DEFAULT_TEST_CHAINSTORE_SIZE);
+            config.headers_file_size = Some(DEFAULT_TEST_CHAINSTORE_SIZE);
+            config.fork_file_size = Some(TEST_FORK_FILE_SIZE);
+            let store = FlatChainStore::new(config).unwrap();
+            ChainState::open_with_clock(store, Network::Regtest, AssumeValidArg::Disabled, clock)
+                .unwrap()
+        };
+        let genesis = genesis_block(Network::Regtest);
+        let header = mined_regtest_child(EASIEST_REGTEST_TARGET_BITS);
+        assert_eq!(header.time, GENESIS_TIME + 600);
+
+        let on_time = open_at(|| LIMIT);
+        on_time.accept_header(header).unwrap();
+        assert_eq!(on_time.get_best_block().unwrap(), (1, header.block_hash()));
+
+        let one_second_behind = open_at(|| LIMIT - 1);
+        assert!(matches!(
+            one_second_behind.accept_header(header),
+            Err(BlockchainError::TimeTooNew)
+        ));
+        assert_eq!(
+            one_second_behind.get_best_block().unwrap(),
+            (0, genesis.block_hash())
+        );
+    }
+
+    #[test]
     fn accept_header_accepts_exactly_the_required_bits() {
         let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Disabled, None);
 

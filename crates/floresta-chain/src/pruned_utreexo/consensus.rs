@@ -2779,5 +2779,5 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "proptests"))]
-#[path = "../../proptests/pruned_utreexo/consensus.rs"]
-mod timestamp_properties;
+#[path = "proptests/consensus.rs"]
+mod proptests;
