@@ -24,6 +24,8 @@ from test_framework.constants import (
 from test_framework.node import Node, NodeType
 from test_framework.util import Utility
 
+pytest_plugins = ["test_framework.rerun"]
+
 
 def pytest_addoption(parser):
     """Register custom pytest command-line options used by this test suite."""
