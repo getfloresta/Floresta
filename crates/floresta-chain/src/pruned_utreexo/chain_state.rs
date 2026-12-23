@@ -61,6 +61,7 @@ use super::chainparams::ChainParams;
 use super::chainstore::ChainStoreWarning;
 use super::chainstore::DiskBlockHeader;
 use super::consensus::Consensus;
+use super::consensus::HeaderTimestamp;
 use super::error::BlockValidationErrors;
 use super::error::BlockchainError;
 use super::partial_chain::PartialChainState;
@@ -255,6 +256,11 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         let expected_target = self.get_next_required_work(&prev_block, height, block_header)?;
         if block_header.bits != expected_target.to_compact_lossy() {
             Err(BlockValidationErrors::BadDiffBits)?;
+        }
+
+        let median_time_past = self.median_time_past(*prev_block)?;
+        if HeaderTimestamp::new(block_header.time).is_too_old(median_time_past) {
+            Err(BlockValidationErrors::TimeTooOld)?;
         }
 
         self.check_bip94_block(block_header, height)?;
@@ -2575,6 +2581,38 @@ mod test {
         ));
         assert_eq!(chain.get_best_block().unwrap(), (0, genesis.block_hash()));
         assert!(chain.get_disk_block_header(&header.block_hash()).is_err());
+    }
+
+    #[test]
+    fn accept_header_checks_parent_median_time_past() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Disabled, None);
+        let genesis = genesis_block(Network::Regtest).header;
+        let mut header = mined_regtest_child(EASIEST_REGTEST_TARGET_BITS);
+        header.time = genesis.time;
+        header.nonce = 0;
+        while header.validate_pow(header.target()).is_err() {
+            header.nonce += 1;
+        }
+
+        assert!(matches!(
+            chain.accept_header(header),
+            Err(BlockchainError::BlockValidation(
+                BlockValidationErrors::TimeTooOld
+            ))
+        ));
+        assert_eq!(chain.get_best_block().unwrap(), (0, genesis.block_hash()));
+        assert!(matches!(
+            chain.get_disk_block_header(&header.block_hash()),
+            Err(BlockchainError::BlockNotPresent)
+        ));
+
+        header.time = genesis.time + 1;
+        header.nonce = 0;
+        while header.validate_pow(header.target()).is_err() {
+            header.nonce += 1;
+        }
+        chain.accept_header(header).unwrap();
+        assert_eq!(chain.get_best_block().unwrap(), (1, header.block_hash()));
     }
 
     #[test]

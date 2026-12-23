@@ -136,6 +136,7 @@ pub enum BlockValidationErrors {
     TooManyCoins,
     NotEnoughPow,
     BadDiffBits,
+    TimeTooOld,
     BadVersion,
     BadMerkleRoot,
     BadWitnessCommitment,
@@ -217,6 +218,12 @@ impl Display for BlockValidationErrors {
             }
             Self::BadDiffBits => {
                 write!(f, "The header's nBits differ from the required difficulty")
+            }
+            Self::TimeTooOld => {
+                write!(
+                    f,
+                    "The header timestamp is not greater than median time past"
+                )
             }
             Self::BadVersion => {
                 write!(f, "The header's version is too old for its height")
