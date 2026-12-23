@@ -141,6 +141,14 @@ pub trait NetworkRpc {
         v2transport: Option<bool>,
     ) -> Result<(), Self::Error>;
 
+    /// Adds an address to the address manager, without connecting to it.
+    fn add_peer_address(
+        &self,
+        address: String,
+        port: Option<u16>,
+        tried: Option<bool>,
+    ) -> Result<AddPeerAddress, Self::Error>;
+
     /// Immediately disconnect from a peer.
     ///
     /// The peer can be referenced either by node_address or node_id.
@@ -248,6 +256,7 @@ pub enum RpcMethods {
 
     // Network
     AddNode,
+    AddPeerAddress,
     DisconnectNode,
     GetAddrManInfo,
     GetConnectionCount,

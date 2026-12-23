@@ -248,6 +248,16 @@ async fn handle_json_rpc_request(
                 .await
                 .map(|v| serde_json::to_value(v).expect(SERIALIZATION_EXPECT_MSG))
         }
+        RpcMethods::AddPeerAddress => {
+            let address = get_at(&params, 0, "address")?;
+            let port = get_optional(&params, 1, "port")?;
+            let tried = get_optional(&params, 2, "tried")?;
+
+            state
+                .add_peer_address(address, port, tried)
+                .await
+                .map(|v| serde_json::to_value(v).expect(SERIALIZATION_EXPECT_MSG))
+        }
         RpcMethods::DisconnectNode => {
             let node_address = get_at(&params, 0, "node_address")?;
             let node_id = get_optional(&params, 1, "node_id")?;
