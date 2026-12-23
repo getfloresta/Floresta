@@ -13,6 +13,8 @@ use bitcoin::BlockHash;
 use bitcoin::bip158::BlockFilter;
 use bitcoin::p2p::ServiceFlags;
 use bitcoin::p2p::address::AddrV2Message;
+use floresta_chain::BlockValidationErrors;
+use floresta_chain::BlockchainError;
 use floresta_chain::ThreadSafeChain;
 use floresta_chain::proof_util;
 use floresta_chain::pruned_utreexo::BlockchainInterface;
@@ -824,7 +826,18 @@ where
                                 return Ok(());
                             }
 
-                            self.chain.accept_header(*header)?;
+                            match self.chain.accept_header(*header) {
+                                Err(BlockchainError::BlockValidation(
+                                    BlockValidationErrors::TimeTooOld,
+                                )) => {
+                                    warn!(
+                                        "Peer {peer} sent a header with a timestamp at or below median time past"
+                                    );
+                                    self.disconnect_and_ban(peer)?;
+                                    return Ok(());
+                                }
+                                result => result?,
+                            }
 
                             // `accept_header` may change the best chain.
                             let (_, best_hash) = self.chain.get_best_block()?;
