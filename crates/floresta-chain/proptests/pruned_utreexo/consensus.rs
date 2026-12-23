@@ -26,6 +26,11 @@ proptest! {
     }
 
     #[test]
+    fn old_time_matches_the_specification(time in timestamp(), median_time_past in any::<u32>()) {
+        prop_assert_eq!(time.is_too_old(median_time_past), time.value() <= median_time_past);
+    }
+
+    #[test]
     fn timestamp_equal_to_mtp_is_too_old(time in timestamp()) {
         prop_assert!(time.is_too_old(time.value()));
     }
