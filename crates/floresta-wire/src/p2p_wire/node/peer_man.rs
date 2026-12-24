@@ -30,6 +30,7 @@ use super::PeerStatus;
 use super::UtreexoNode;
 use crate::address_man::AddressMan;
 use crate::address_man::AddressState;
+use crate::address_man::ConnectionFailureKind;
 use crate::address_man::LocalAddress;
 use crate::bitcoin_socket_addr::BitcoinSocketAddr;
 use crate::block_proof::Bitmap;
@@ -268,12 +269,22 @@ where
     }
 
     pub(crate) fn ask_for_addresses(&mut self) -> Result<(), WireError> {
-        self.send_to_random_peer_with_predicate(
+        let request_inflight = self
+            .inflight
+            .keys()
+            .any(|request| matches!(request, InflightRequests::GetAddresses(_)));
+        if request_inflight || !self.address_man.needs_address_discovery() {
+            return Ok(());
+        }
+
+        let peer = self.send_to_random_peer_with_predicate(
             NodeRequest::GetAddresses,
             ServiceFlags::NONE,
             |peer| peer.state == PeerStatus::Ready && peer.kind.is_full_relay(),
         )?;
-
+        self.inflight
+            .insert(InflightRequests::GetAddresses(peer), (peer, Instant::now()));
+        self.last_get_address_request = Instant::now();
         Ok(())
     }
 
@@ -323,38 +334,35 @@ where
             }
         }
 
+        // Every peer with a completed handshake is connected, regardless of its connection kind.
+        // Keeping this state accurate prevents the address manager from selecting the same
+        // endpoint while a feeler, extra, or soon-to-be-disconnected peer is still alive.
+        self.address_man
+            .update_set_service_flag(version.address_id, version.services)
+            .update_set_state(version.address_id, AddressState::Connected);
+
         if version.kind == ConnectionKind::Feeler {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-
-            self.address_man
-                .update_set_service_flag(version.address_id, version.services)
-                .update_set_state(version.address_id, AddressState::Tried(now));
-
-            debug!(
-                "Feeler peer {peer} completed handshake; marking address tried and disconnecting"
-            );
+            debug!("Feeler peer {peer} completed handshake; disconnecting");
             self.send_to_peer(peer, NodeRequest::Shutdown)?;
             return Ok(());
         }
 
-        if version.kind == ConnectionKind::AddrFetch {
-            debug!("Addr-fetch peer {peer} completed handshake; requesting addresses");
+        let request_inflight = self
+            .inflight
+            .keys()
+            .any(|request| matches!(request, InflightRequests::GetAddresses(_)));
+        let should_request_addresses = version.kind == ConnectionKind::AddrFetch
+            || (!request_inflight
+                && version.kind.is_full_relay()
+                && self.address_man.needs_address_discovery());
+        if should_request_addresses {
             self.send_to_peer(peer, NodeRequest::GetAddresses)?;
             self.inflight
-                .insert(InflightRequests::GetAddresses, (peer, Instant::now()));
+                .insert(InflightRequests::GetAddresses(peer), (peer, Instant::now()));
+            self.last_get_address_request = Instant::now();
+        }
 
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-
-            self.address_man
-                .update_set_service_flag(version.address_id, version.services)
-                .update_set_state(version.address_id, AddressState::Tried(now));
-
+        if version.kind == ConnectionKind::AddrFetch {
             return Ok(());
         }
 
@@ -375,16 +383,6 @@ where
                 .insert(InflightRequests::Headers, (peer, Instant::now()));
 
             return Ok(());
-        }
-
-        if !version.kind.is_block_relay_only() {
-            debug!(
-                "Requesting addresses from peer {peer} kind={:?}",
-                version.kind
-            );
-            self.send_to_peer(peer, NodeRequest::GetAddresses)?;
-            self.inflight
-                .insert(InflightRequests::GetAddresses, (peer, Instant::now()));
         }
 
         info!(
@@ -411,18 +409,6 @@ where
                         peer_data.services, needs
                     );
                     peer_data.channel.send(NodeRequest::Shutdown)?;
-                    self.address_man.update_set_state(
-                        version.address_id,
-                        AddressState::Tried(
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap()
-                                .as_secs(),
-                        ),
-                    );
-
-                    self.address_man
-                        .update_set_service_flag(version.address_id, version.services);
 
                     return Ok(());
                 }
@@ -463,10 +449,6 @@ where
                     .or_default()
                     .push(peer);
             }
-
-            self.address_man
-                .update_set_state(version.address_id, AddressState::Connected)
-                .update_set_service_flag(version.address_id, version.services);
 
             self.peer_ids.push(peer);
 
@@ -598,6 +580,34 @@ where
             _ => Ok(Some(msg)),
         }
     }
+    pub(crate) fn handle_connection_failed(
+        &mut self,
+        peer: PeerId,
+        address_id: usize,
+        kind: ConnectionKind,
+        failure: ConnectionFailureKind,
+        error: &str,
+    ) {
+        if self
+            .inflight
+            .remove(&InflightRequests::Connect(peer))
+            .is_none()
+        {
+            return;
+        }
+
+        self.peers.remove(&peer);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.address_man.record_connection_task_failure(failure);
+        self.address_man
+            .update_set_state(address_id, AddressState::Failed(now));
+        debug!(
+            "Connection failed: peer={peer} address_id={address_id} kind={kind:?} failure={failure:?} error={error}"
+        );
+    }
 
     pub(crate) fn handle_disconnection(&mut self, peer: u32, idx: usize) -> Result<(), WireError> {
         if let Some(p) = self.peers.remove(&peer) {
@@ -617,7 +627,7 @@ where
                     self.address_man
                         .update_set_state(idx, AddressState::Tried(now));
                 }
-                PeerStatus::Awaiting => {
+                PeerStatus::Awaiting | PeerStatus::Unresponsive => {
                     self.address_man
                         .update_set_state(idx, AddressState::Failed(now));
                 }
@@ -738,11 +748,47 @@ where
         }
     }
 
+    fn unreliable_services_for_timeout(&self, request: &InflightRequests) -> ServiceFlags {
+        match request {
+            InflightRequests::UtreexoProof(_) => self.context.utreexo_service(),
+            InflightRequests::UtreexoState(_) => ServiceFlags::from(service_flags::UTREEXO_ARCHIVE),
+            _ => ServiceFlags::NONE,
+        }
+    }
+
+    /// Marks a timed-out peer as failed without assigning banscore.
+    fn mark_peer_unresponsive(&mut self, peer: PeerId, unreliable: ServiceFlags) {
+        let Some((address_id, current_services)) = self
+            .peers
+            .get(&peer)
+            .map(|peer| (peer.address.id, peer.services))
+        else {
+            return;
+        };
+        let updated_services = self
+            .address_man
+            .mark_services_unreliable(address_id, unreliable)
+            .unwrap_or_else(|| {
+                ServiceFlags::from(current_services.to_u64() & !unreliable.to_u64())
+            });
+
+        if let Some(peer_data) = self.peers.get_mut(&peer) {
+            peer_data.state = PeerStatus::Unresponsive;
+            peer_data.services = updated_services;
+        }
+        for (service, peers) in &mut self.peer_by_service {
+            if unreliable.has(*service) {
+                peers.retain(|&candidate| candidate != peer);
+            }
+        }
+    }
+
     /// Checks whether some of our inflight requests have timed out.
     ///
     /// Disconnects unresponsive peers without banning them and retries their requests.
     /// Manual peers keep their connection when requests time out.
-    /// Address timeouts only disconnect feeler peers.
+    /// Address timeouts only disconnect short-lived peers.
+    /// Service-specific timeouts temporarily downgrade the corresponding advertised capability.
     pub(crate) fn check_for_timeout(&mut self) -> Result<(), WireError> {
         let now = Instant::now();
 
@@ -779,11 +825,24 @@ where
             // Remove it now to avoid retrying it both during disconnection and below.
             self.inflight.remove(&req);
 
+            match req {
+                InflightRequests::GetAddresses(_) => self.address_man.record_getaddr_timeout(),
+                InflightRequests::Connect(_) => self.address_man.record_connection_timeout(),
+                InflightRequests::Headers => self.address_man.record_headers_timeout(),
+                InflightRequests::Blocks(_) => {
+                    self.address_man.record_block_request_timeout();
+                }
+                InflightRequests::GetFilters => {
+                    self.address_man.record_other_request_timeout();
+                }
+                InflightRequests::UtreexoProof(_) | InflightRequests::UtreexoState(_) => {}
+            }
             debug!("Request timed out: {req:?}");
             if let Some(peer_data) = self.peers.get(&peer) {
                 // Do not disconnect peers on missing address replies, except for
                 // short-lived connections.
-                if matches!(req, InflightRequests::GetAddresses) && !peer_data.kind.is_short_lived()
+                if matches!(req, InflightRequests::GetAddresses(_))
+                    && !peer_data.kind.is_short_lived()
                 {
                     continue;
                 }
@@ -792,6 +851,8 @@ where
                 if !peer_data.kind.is_manual() || matches!(req, InflightRequests::Connect(_)) {
                     let idx = peer_data.address.id;
                     let _ = self.send_to_peer(peer, NodeRequest::Shutdown);
+                    let unreliable = self.unreliable_services_for_timeout(&req);
+                    self.mark_peer_unresponsive(peer, unreliable);
 
                     // Remove the peer before retrying, without waiting for its task to stop.
                     // It cannot be selected again, and the common handler discards late replies.
@@ -801,6 +862,7 @@ where
                 }
             }
 
+            // Retry through another eligible peer without increasing banscore.
             if let Err(e) = self.redo_inflight_request(&req) {
                 // CRITICAL: never drop the request, so we retry it later, on the next tick.
                 // Keep the old timestamp so it stays expired.
@@ -823,7 +885,7 @@ where
         const ADDRESS_TIME_CUTOFF: Duration = Duration::from_secs(600); // 10 minutes
 
         debug!("Got {} addresses from peer {}", addresses.len(), peer);
-        self.inflight.remove(&InflightRequests::GetAddresses);
+        self.inflight.remove(&InflightRequests::GetAddresses(peer));
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -858,7 +920,8 @@ where
     ) -> Result<(), WireError> {
         match req {
             InflightRequests::UtreexoProof(block_hash) => {
-                if !self.has_utreexo_peers() {
+                let required_service = self.context.utreexo_service();
+                if !self.has_service_peers(required_service) {
                     return Ok(());
                 }
 
@@ -874,7 +937,7 @@ where
 
                 let peer = self.send_to_fast_peer(
                     NodeRequest::GetBlockProof((*block_hash, Bitmap::new(), Bitmap::new())),
-                    service_flags::UTREEXO.into(),
+                    required_service,
                 )?;
 
                 self.inflight.insert(
@@ -899,7 +962,7 @@ where
             InflightRequests::UtreexoState(_) => {
                 let peer = self.send_to_fast_peer(
                     NodeRequest::GetUtreexoState((self.chain.get_block_hash(0).unwrap(), 0)),
-                    service_flags::UTREEXO.into(),
+                    service_flags::UTREEXO_ARCHIVE.into(),
                 )?;
                 self.inflight
                     .insert(InflightRequests::UtreexoState(peer), (peer, Instant::now()));
@@ -922,8 +985,8 @@ where
                     .insert(InflightRequests::GetFilters, (peer, Instant::now()));
             }
 
-            InflightRequests::Connect(_) | InflightRequests::GetAddresses => {
-                // We don't need to do anything here
+            InflightRequests::Connect(_) | InflightRequests::GetAddresses(_) => {
+                // Connection attempts and address discovery are not retried as data requests.
             }
         }
 
@@ -933,6 +996,12 @@ where
     pub(crate) fn save_peers(&self) -> Result<(), WireError> {
         self.address_man
             .dump_peers(&self.datadir)
+            .map_err(WireError::Io)
+    }
+
+    pub(crate) fn save_peer_selection_stats(&self) -> Result<(), WireError> {
+        self.address_man
+            .dump_selection_stats(&self.datadir)
             .map_err(WireError::Io)
     }
 
@@ -1018,12 +1087,14 @@ where
         metrics.utreexo_peer_count.set(utreexo_peers as f64);
     }
 
+    pub(crate) fn has_service_peers(&self, service: ServiceFlags) -> bool {
+        self.peer_by_service
+            .get(&service)
+            .is_some_and(|peers| !peers.is_empty())
+    }
+
     pub(crate) fn has_utreexo_peers(&self) -> bool {
-        !self
-            .peer_by_service
-            .get(&service_flags::UTREEXO.into())
-            .unwrap_or(&Vec::new())
-            .is_empty()
+        self.has_service_peers(service_flags::UTREEXO.into())
     }
 
     pub(crate) fn has_compact_filters_peer(&self) -> bool {

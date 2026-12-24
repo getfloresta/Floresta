@@ -21,8 +21,6 @@ use floresta_chain::pruned_utreexo::partial_chain::PartialChainState;
 use floresta_common::service_flags;
 use floresta_common::try_and_log;
 use floresta_common::try_and_warn;
-use rand::rng;
-use rand::seq::IteratorRandom;
 use rustreexo::stump::Stump;
 use tokio::time;
 use tokio::time::MissedTickBehavior;
@@ -164,7 +162,11 @@ where
         // Keep half the running-mode peer limit to leave room for fresh peers.
         let peers_to_keep = RunningNode::MAX_OUTGOING_PEERS / 2;
         let peers_to_disconnect = sync.connected_peers().saturating_sub(peers_to_keep);
-        let protected_services = &[service_flags::UTREEXO.into()];
+        let protected_services = &[
+            service_flags::UTREEXO.into(),
+            service_flags::UTREEXO_ARCHIVE.into(),
+            ServiceFlags::COMPACT_FILTERS,
+        ];
         sync.disconnect_random_peers(peers_to_disconnect, protected_services);
 
         Ok(Self {
@@ -176,41 +178,43 @@ where
     /// This function is called periodically to check if we have:
     /// - 10 connections
     /// - At least one utreexo peer
-    /// - At least one compact filters peer
+    /// - At least one compact filters peer when compact filters are enabled
     ///
     /// If we are missing the special peers but have 10 connections, we should disconnect one
     /// random peer and try to connect to a utreexo and a compact filters peer.
     fn check_connections(&mut self) -> Result<(), WireError> {
         // retry the added peers connections
         self.maybe_open_connection_with_added_peers()?;
+        let protected_services = &[
+            service_flags::UTREEXO.into(),
+            service_flags::UTREEXO_ARCHIVE.into(),
+            ServiceFlags::COMPACT_FILTERS,
+        ];
 
         // if we have 10 connections, but not a single utreexo or CBF one, disconnect one random
         // peer and create a utreexo and CBS connection
-        if !self.has_utreexo_peers() {
+        if !self.has_utreexo_peers()
+            && self.pending_regular_connections(service_flags::UTREEXO.into()) == 0
+        {
             if self.connected_peers() >= RunningNode::MAX_OUTGOING_PEERS {
-                self.peers
-                    .values()
-                    .filter(|peer| peer.kind.is_regular())
-                    .choose(&mut rng())
-                    .and_then(|p| p.channel.send(NodeRequest::Shutdown).ok());
+                self.disconnect_random_peers(1, protected_services);
             }
 
-            self.maybe_open_connection(service_flags::UTREEXO.into())?;
+            self.maybe_open_connection(service_flags::UTREEXO.into(), 1)?;
         }
 
-        if self.block_filters.is_some() && !self.has_compact_filters_peer() {
+        if self.block_filters.is_some()
+            && !self.has_compact_filters_peer()
+            && self.pending_regular_connections(ServiceFlags::COMPACT_FILTERS) == 0
+        {
             if self.connected_peers() >= RunningNode::MAX_OUTGOING_PEERS {
-                self.peers
-                    .values()
-                    .filter(|peer| peer.kind.is_regular())
-                    .choose(&mut rng())
-                    .and_then(|p| p.channel.send(NodeRequest::Shutdown).ok());
+                self.disconnect_random_peers(1, protected_services);
             }
 
-            self.maybe_open_connection(ServiceFlags::COMPACT_FILTERS)?;
+            self.maybe_open_connection(ServiceFlags::COMPACT_FILTERS, 1)?;
         }
 
-        self.maybe_open_connection(ServiceFlags::NONE)?;
+        self.maybe_open_connection(ServiceFlags::NONE, RunningNode::NEW_CONNECTIONS_BATCH_SIZE)?;
 
         Ok(())
     }
@@ -459,6 +463,11 @@ where
             RunningNode::PEER_DB_DUMP_INTERVAL,
         );
 
+        periodic_job!(
+            self.last_peer_stats_dump => self.save_peer_selection_stats(),
+            RunningNode::PEER_SELECTION_STATS_INTERVAL,
+        );
+
         // Rework our address database
         periodic_job!(
             self.context.last_address_rearrange => self.address_man.rearrange_buckets(),
@@ -466,15 +475,15 @@ where
             no_log,
         );
 
-        // Perhaps we need more connections
+        // Free expired reservations before calculating outbound capacity.
+        try_and_log!(self.check_for_timeout());
+
+        // Perhaps we need more connections.
         periodic_job!(
             self.last_connection => self.check_connections(),
             RunningNode::TRY_NEW_CONNECTION,
             no_log,
         );
-
-        // Check if some of our peers have timed out a request
-        try_and_log!(self.check_for_timeout());
 
         // Open new feeler connection periodically
         periodic_job!(
@@ -674,6 +683,15 @@ where
 
             NodeNotification::DnsSeedAddresses(addresses) => {
                 self.address_man.push_addresses(&addresses);
+            }
+            NodeNotification::ConnectionFailed {
+                peer,
+                address_id,
+                kind,
+                failure,
+                error,
+            } => {
+                self.handle_connection_failed(peer, address_id, kind, failure, &error);
             }
 
             NodeNotification::FromPeer(peer, message, time) => {

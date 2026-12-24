@@ -52,6 +52,7 @@ use tracing::info;
 
 use super::UtreexoNodeConfig;
 use super::address_man::AddressMan;
+use super::address_man::ConnectionFailureKind;
 use super::address_man::LocalAddress;
 use super::block_proof::Bitmap;
 use super::error::WireError;
@@ -73,6 +74,13 @@ type WorkerResult = Result<SwiftSyncDelta, BlockchainError>;
 #[derive(Debug)]
 pub enum NodeNotification {
     DnsSeedAddresses(Vec<LocalAddress>),
+    ConnectionFailed {
+        peer: PeerId,
+        address_id: usize,
+        kind: ConnectionKind,
+        failure: ConnectionFailureKind,
+        error: String,
+    },
     FromPeer(u32, PeerMessages, Instant),
     FromUser(UserRequest, oneshot::Sender<NodeResponse>),
     /// Returns the validation result with the delta SwiftSync aggregator and the total unspent
@@ -168,8 +176,8 @@ pub(crate) enum InflightRequests {
     /// Requests the peer to send us the utreexo proof for a given block
     UtreexoProof(BlockHash),
 
-    /// We've requested addresses from a peer
-    GetAddresses,
+    /// We've requested addresses from a specific peer.
+    GetAddresses(PeerId),
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -365,6 +373,7 @@ pub struct NodeCommon<Chain: ChainBackend> {
     pub(crate) last_tip_update: Instant,
     pub(crate) last_connection: Instant,
     pub(crate) last_peer_db_dump: Instant,
+    pub(crate) last_peer_stats_dump: Instant,
     pub(crate) last_block_request: u32,
     pub(crate) last_get_address_request: Instant,
     pub(crate) last_send_addresses: Instant,
@@ -416,6 +425,8 @@ pub enum PeerStatus {
     Awaiting,
     Ready,
     Banned,
+    /// A request timed out. Disconnect without banning and retry this address later.
+    Unresponsive,
 }
 
 impl<T, Chain> UtreexoNode<Chain, T>
@@ -470,6 +481,7 @@ where
                 last_tip_update: Instant::now(),
                 last_connection: Instant::now(),
                 last_peer_db_dump: Instant::now(),
+                last_peer_stats_dump: Instant::now(),
                 last_feeler: Instant::now(),
                 blocks: HashMap::new(),
                 last_get_address_request: Instant::now(),
@@ -495,6 +507,7 @@ where
             try_and_log!(self.send_to_peer(*peer, NodeRequest::Shutdown));
         }
         try_and_log!(self.save_peers());
+        try_and_log!(self.save_peer_selection_stats());
         try_and_log!(self.chain.flush());
     }
 }
