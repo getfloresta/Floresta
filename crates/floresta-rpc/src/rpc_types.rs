@@ -106,6 +106,47 @@ pub enum GetBlockHeaderRes {
     Verbose(Box<GetBlockHeaderVerbose>),
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+/// Return type for `verifyutxochaintipinclusionproof`, supports both its verbose version and non-verbose.
+///
+/// The non-verbose version tells whether a proof is valid given the internal utreexo accumulator.
+pub enum VerifyUtxoChainTipInclusionProofRes {
+    /// No verbosity, tells whether a proof is valid.
+    Zero(bool),
+
+    /// Verbosity one, with more detailed information about the proof
+    One(VerifyUtxoChainTipInclusionProofVerbose),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+/// Return type for `verifyutxochaintipinclusionproof`
+///
+/// Field names match utreexod's `proveutxochaintipinclusion` response.
+pub struct VerifyUtxoChainTipInclusionProofVerbose {
+    /// Whether this proof is valid
+    pub valid: bool,
+
+    /// The block hash that this proof was proved.
+    #[serde(rename = "provedathash")]
+    pub proved_at_hash: String,
+
+    /// The targets that this proof is proving.
+    #[serde(rename = "prooftargets")]
+    pub targets: Vec<u64>,
+
+    /// Proof hashes.
+    #[serde(rename = "proofhashes")]
+    pub proof_hashes: Vec<String>,
+
+    /// Which of the hashes were proven.
+    #[serde(rename = "hashesproven")]
+    pub hashes_proven: Vec<String>,
+
+    /// Whether the proof was made at a block other than the one it was checked against.
+    pub stale: bool,
+}
+
 /// A confidence enum to auxiliate rescan timestamp values.
 ///
 /// Tells how much confidence you need for this rescan request. That is, the how conservative you want floresta to be when determining which block to start the rescan.

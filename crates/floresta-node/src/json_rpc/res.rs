@@ -152,6 +152,7 @@ pub mod jsonrpc_interface {
     pub const NO_BLOCK_FILTERS: i16 = SERVER_ERROR_MIN + 7; // -32092
     pub const NODE_ERROR: i16 = SERVER_ERROR_MIN + 8; // -32091
     pub const CHAIN_ERROR: i16 = SERVER_ERROR_MIN + 9; // -32090
+    pub const STALE_PROOF: i16 = SERVER_ERROR_MIN + 11; // -32088
     pub const FILTERS_ERROR: i16 = SERVER_ERROR_MAX; // -32000
 
     #[derive(Debug)]
@@ -256,6 +257,15 @@ pub mod jsonrpc_interface {
 
         /// Invalid coinbase transaction
         InvalidCoinbaseTransaction(String),
+
+        /// The user sent an invalid proof
+        InvalidProof(String),
+
+        /// Accumulator not found for block.
+        UnknownUtreexoAcc(String),
+
+        /// The proof was not made at the current tip.
+        StaleProof { tip: String, proved_at: String },
     }
 
     impl_error_from!(JsonRpcError, MempoolError, MempoolAccept);
@@ -296,6 +306,9 @@ pub mod jsonrpc_interface {
                 | Self::EmptyTxids
                 | Self::DuplicatedTxid(_)
                 | Self::InvalidCoinbaseTransaction(_)
+                | Self::InvalidProof(_)
+                | Self::UnknownUtreexoAcc(_)
+                | Self::StaleProof { .. }
                 | Self::Wallet(_) => StatusCode::BAD_REQUEST,
 
                 // 404 Not Found - resource/method doesn't exist
@@ -347,6 +360,18 @@ pub mod jsonrpc_interface {
                     message: "Invalid hex encoding".into(),
                     data: None,
                 },
+                Self::UnknownUtreexoAcc(block) => RpcError {
+                    code: INVALID_METHOD_PARAMETERS,
+                    message: format!("Utreexo accumulator for {block} is unknown"),
+                    data: None,
+                },
+                Self::StaleProof { tip, proved_at } => RpcError {
+                    code: STALE_PROOF,
+                    message: format!(
+                        "Possibly stale proof. The current chain tip is at block {tip} but the given proof was generated at block {proved_at}"
+                    ),
+                    data: None,
+                },
                 Self::InvalidScript => RpcError {
                     code: INVALID_METHOD_PARAMETERS,
                     message: "Invalid script".into(),
@@ -365,6 +390,11 @@ pub mod jsonrpc_interface {
                 Self::InvalidTimestamp => RpcError {
                     code: INVALID_METHOD_PARAMETERS,
                     message: "Invalid timestamp".into(),
+                    data: None,
+                },
+                Self::InvalidProof(proof) => RpcError {
+                    code: INVALID_METHOD_PARAMETERS,
+                    message: format!("Invalid proof: {proof}"),
                     data: None,
                 },
                 Self::InvalidMemInfoMode => RpcError {

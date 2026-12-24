@@ -1027,9 +1027,6 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
             None => Ok(true),
         }
     }
-    pub fn acc(&self) -> Stump {
-        read_lock!(self).acc.to_owned()
-    }
     /// Returns the next required work for the next block, usually it's just the last block's target
     /// but if we are in a retarget period, it's calculated from the last 2016 blocks.
     fn get_next_required_work(
@@ -1186,8 +1183,22 @@ impl<PersistedState: ChainStore> BlockchainInterface for ChainState<PersistedSta
         self.get_branch_work(header)
     }
 
-    fn acc(&self) -> Stump {
-        read_lock!(self).acc.to_owned()
+    fn get_tip_acc(&self) -> Stump {
+        read_lock!(self).acc.clone()
+    }
+
+    fn get_acc(&self, block: BlockHash) -> Result<Option<Stump>, Self::Error> {
+        let height = self
+            .get_block_height(&block)?
+            .ok_or(BlockchainError::BlockNotPresent)?;
+
+        // Roots are stored per height of the best chain only.
+        let best_chain_block = read_lock!(self).chainstore.get_block_hash(height)?;
+        if best_chain_block != Some(block) {
+            return Ok(None);
+        }
+
+        self.get_roots_for_block(height)
     }
 
     fn size_on_disk(&self) -> Result<u64, Self::Error> {
@@ -1425,10 +1436,6 @@ impl<PersistedState: ChainStore> UpdatableChainstate for ChainState<PersistedSta
         self.reorg(new_tip)
     }
 
-    fn get_acc(&self) -> Stump {
-        self.acc()
-    }
-
     fn mark_block_as_valid(&self, block: BlockHash) -> Result<(), BlockchainError> {
         let header = self.get_disk_block_header(&block)?;
         let height = header.try_height()?;
@@ -1559,7 +1566,7 @@ impl<PersistedState: ChainStore> UpdatableChainstate for ChainState<PersistedSta
             .any(|subscriber| subscriber.wants_spent_utxos())
             .then(|| inputs.clone());
 
-        let acc = Consensus::update_acc(&self.acc(), block, height, proof, del_hashes)?;
+        let acc = Consensus::update_acc(&self.get_tip_acc(), block, height, proof, del_hashes)?;
         self.validate_block_no_acc(block, height, inputs)?;
 
         self.update_view(height, &block.header, acc)?;
@@ -2087,7 +2094,7 @@ mod test {
             "expected a transaction failure from malleated leaf data: {validation_error:?}"
         );
 
-        let acc = chain.acc();
+        let acc = chain.get_tip_acc();
         let error = chain
             .connect_block(&block, proof.clone(), bad_inputs, bad_hashes)
             .unwrap_err();
@@ -2097,7 +2104,7 @@ mod test {
             matches!(error, BlockchainError::AccumulatorError(_)),
             "must reject the proof, not the block: {error:?}"
         );
-        assert_eq!(chain.acc(), acc);
+        assert_eq!(chain.get_tip_acc(), acc);
         assert_eq!(chain.get_validation_index().unwrap(), 100);
         assert!(matches!(
             chain.get_disk_block_header(&block.block_hash()).unwrap(),
@@ -2872,7 +2879,7 @@ mod test {
                 == bhash!("45c74beefa2a110715377e023d4260168b4cafbb0891f3b0869aea30867acc87")
             {
                 // This is the block we will reorg to
-                fork_acc = chain.acc();
+                fork_acc = chain.get_tip_acc();
             }
         }
 
@@ -2895,7 +2902,7 @@ mod test {
 
         assert_eq!(chain.get_best_block().unwrap(), expected);
         assert_eq!(
-            chain.acc(),
+            chain.get_tip_acc(),
             fork_acc,
             "The accumulator should not change when accepting headers only",
         );
@@ -3146,14 +3153,14 @@ mod test {
         long_chain: &[Block],
     ) -> HashMap<BlockHash, Stump> {
         let mut accs = HashMap::new();
-        accs.insert(chain.get_block_hash(0).unwrap(), chain.acc());
+        accs.insert(chain.get_block_hash(0).unwrap(), chain.get_tip_acc());
 
         for block in short_chain {
             chain.accept_header(block.header).unwrap();
             chain
                 .connect_block(block, Proof::default(), HashMap::new(), Vec::new())
                 .unwrap();
-            accs.insert(block.block_hash(), chain.acc());
+            accs.insert(block.block_hash(), chain.get_tip_acc());
         }
 
         for block in long_chain {
@@ -3164,7 +3171,7 @@ mod test {
             chain
                 .connect_block(block, Proof::default(), HashMap::new(), Vec::new())
                 .unwrap();
-            accs.insert(block.block_hash(), chain.acc());
+            accs.insert(block.block_hash(), chain.get_tip_acc());
         }
 
         accs
@@ -3248,7 +3255,7 @@ mod test {
 
         assert_eq!(chain.get_validation_index().unwrap(), 4);
 
-        let acc = chain.acc();
+        let acc = chain.get_tip_acc();
         assert_ne!(acc, Stump::new(), "we validated four blocks");
 
         // The long chain forks at block 5, above our validation index, so the reorg doesn't
@@ -3259,7 +3266,7 @@ mod test {
 
         assert_eq!(chain.get_validation_index().unwrap(), 4);
         assert_eq!(
-            chain.acc(),
+            chain.get_tip_acc(),
             acc,
             "a reorg above the validation index must not change the accumulator",
         );
@@ -3295,7 +3302,7 @@ mod test {
         // Mark the fork point as validated without saving any roots for it. A store can only
         // reach this shape if it drifted, and it is the shape that makes `reorg_acc` fail: a
         // reorg lands on a block that claims to be validated but has no accumulator to publish.
-        let acc = chain.acc();
+        let acc = chain.get_tip_acc();
         chain
             .mark_block_as_valid(short_chain[4].block_hash())
             .unwrap();
@@ -3326,7 +3333,7 @@ mod test {
             "the validation index must still point to a block we validated",
         );
         assert_eq!(chain.get_block_hash(6).unwrap(), block_after_fork);
-        assert_eq!(chain.acc(), acc);
+        assert_eq!(chain.get_tip_acc(), acc);
     }
 
     #[test]
@@ -3430,7 +3437,7 @@ mod test {
 
         assert_eq!(chain.get_validation_index().unwrap(), assumed_height);
         assert_eq!(
-            chain.acc(),
+            chain.get_tip_acc(),
             acc,
             "a restart must not throw the assumed accumulator away",
         );
@@ -3466,7 +3473,7 @@ mod test {
             .unwrap();
 
         assert_eq!(chain.get_validation_index().unwrap(), 10);
-        assert_eq!(chain.acc(), acc);
+        assert_eq!(chain.get_tip_acc(), acc);
 
         for block in &long_chain {
             chain.accept_header(block.header).unwrap();
@@ -3479,7 +3486,7 @@ mod test {
         );
         assert_eq!(chain.get_validation_index().unwrap(), 0);
         assert_eq!(
-            chain.acc(),
+            chain.get_tip_acc(),
             Stump::new(),
             "the assumed accumulator belongs to a chain we abandoned",
         );
@@ -3540,7 +3547,7 @@ mod test {
             long_chain.last().unwrap().block_hash(),
         );
         assert_eq!(chain.get_validation_index().unwrap(), 0);
-        assert_eq!(chain.acc(), Stump::new());
+        assert_eq!(chain.get_tip_acc(), Stump::new());
 
         for height in 1..=chain.get_best_block().unwrap().0 {
             let hash = chain.get_block_hash(height).unwrap();
@@ -3549,6 +3556,147 @@ mod test {
             assert!(
                 matches!(header, DiskBlockHeader::HeadersOnly(_, _)),
                 "block {height} must stay `HeadersOnly`, but is stored as {header:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_get_tip_acc() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+
+        // Initially the tip accumulator should be empty (genesis has no UTXOs processed)
+        assert_eq!(chain.get_tip_acc(), Stump::new());
+
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+        let short_chain: Vec<Block> = blocks[0]
+            .iter()
+            .map(|s| deserialize_hex(s).unwrap())
+            .collect();
+
+        let mut prev_acc = chain.get_tip_acc();
+
+        for block in &short_chain {
+            chain.accept_header(block.header).unwrap();
+            chain
+                .connect_block(block, Proof::default(), HashMap::new(), Vec::new())
+                .unwrap();
+
+            let current_acc = chain.get_tip_acc();
+            // The tip accumulator should update after each block connection
+            assert_ne!(
+                current_acc,
+                prev_acc,
+                "Tip accumulator should change after connecting block {}",
+                block.block_hash()
+            );
+            prev_acc = current_acc;
+        }
+    }
+
+    #[test]
+    fn test_get_acc() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+        let short_chain: Vec<Block> = blocks[0]
+            .iter()
+            .map(|s| deserialize_hex(s).unwrap())
+            .collect();
+
+        // Connect all blocks
+        for block in &short_chain {
+            chain.accept_header(block.header).unwrap();
+            chain
+                .connect_block(block, Proof::default(), HashMap::new(), Vec::new())
+                .unwrap();
+        }
+
+        // Each connected block should have a stored accumulator
+        for block in &short_chain {
+            let acc = chain
+                .get_acc(block.block_hash())
+                .expect("get_acc should not error for a connected block");
+            assert!(
+                acc.is_some(),
+                "Connected block {} should have a stored accumulator",
+                block.block_hash()
+            );
+        }
+
+        // The accumulator for the last connected block should match the current tip accumulator
+        let last_block = short_chain.last().unwrap();
+        let last_acc = chain.get_acc(last_block.block_hash()).unwrap().unwrap();
+        assert_eq!(
+            last_acc,
+            chain.get_tip_acc(),
+            "The last connected block's accumulator should equal the tip accumulator"
+        );
+
+        // Genesis has no saved accumulator (ChainState::new doesn't call save_roots_for_block)
+        let genesis_hash = genesis_block(Network::Regtest).block_hash();
+        let genesis_acc = chain
+            .get_acc(genesis_hash)
+            .expect("get_acc should not error for genesis");
+        assert!(
+            genesis_acc.is_none(),
+            "Genesis should have no stored accumulator"
+        );
+    }
+
+    #[test]
+    fn test_get_acc_unknown_block() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+
+        // A completely unknown block hash should return an error
+        let unknown_hash =
+            bhash!("0000000000000000000000000000000000000000000000000000000000000001");
+        let result = chain.get_acc(unknown_hash);
+        assert!(
+            matches!(result, Err(BlockchainError::BlockNotPresent)),
+            "get_acc should return BlockNotPresent for an unknown block hash, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_get_acc_fork_block() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+        let parse_blocks = |blocks: &[&str]| {
+            blocks
+                .iter()
+                .map(|s| deserialize_hex(s).unwrap())
+                .collect::<Vec<Block>>()
+        };
+        let short_chain = parse_blocks(&blocks[0]); // 10 blocks on genesis
+        let long_chain = parse_blocks(&blocks[1]); // 11 blocks forking from block 5
+
+        for block in &short_chain {
+            chain.accept_header(block.header).unwrap();
+            chain
+                .connect_block(block, Proof::default(), HashMap::new(), Vec::new())
+                .unwrap();
+        }
+        for block in &long_chain {
+            chain.accept_header(block.header).unwrap();
+        }
+        for block in &long_chain {
+            chain
+                .connect_block(block, Proof::default(), HashMap::new(), Vec::new())
+                .unwrap();
+        }
+
+        // Blocks 6 to 10 of the short chain are now in a fork. The roots stored at
+        // their heights belong to the long chain, so they have no accumulator of their own.
+        for block in &short_chain[5..] {
+            let acc = chain.get_acc(block.block_hash()).unwrap();
+            assert_eq!(
+                acc,
+                None,
+                "fork block {} has no accumulator",
+                block.block_hash()
             );
         }
     }

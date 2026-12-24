@@ -600,7 +600,7 @@ pub async fn run_backfill_node(node: UtreexoNode<PartialChainState, SyncNode>) -
         node.run(move |chain: &PartialChainState| {
             *outcome_cb.lock().unwrap() = Some(BackfillOutcome {
                 height: chain.get_height().unwrap(),
-                acc: chain.get_acc(),
+                acc: chain.get_tip_acc(),
                 has_invalid_blocks: chain.has_invalid_blocks(),
                 is_in_ibd: chain.is_in_ibd(),
             });
