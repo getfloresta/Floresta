@@ -980,8 +980,11 @@ impl AddressMan {
         }
 
         match state {
-            AddressState::Banned(_) => {
+            AddressState::Banned(_) | AddressState::NeverTried | AddressState::Failed(_) => {
                 self.good_addresses.retain(|&x| x != idx);
+                for peers in self.good_peers_by_service.values_mut() {
+                    peers.retain(|&x| x != idx);
+                }
             }
             AddressState::Tried(_) => {
                 if !self.good_addresses.contains(&idx) {
@@ -994,9 +997,6 @@ impl AddressMan {
                     self.push_if_has_service(&address, ServiceFlags::NONE); // this means any peer
                     self.push_if_has_service(&address, ServiceFlags::COMPACT_FILTERS);
                 }
-            }
-            AddressState::NeverTried => {
-                self.good_addresses.retain(|&x| x != idx);
             }
             AddressState::Connected => {
                 self.addresses.entry(idx).and_modify(|addr| {
@@ -1012,12 +1012,6 @@ impl AddressMan {
                     self.push_if_has_service(&address, service_flags::UTREEXO.into());
                     self.push_if_has_service(&address, ServiceFlags::NONE); // this means any peer
                     self.push_if_has_service(&address, ServiceFlags::COMPACT_FILTERS);
-                }
-            }
-            AddressState::Failed(_) => {
-                self.good_addresses.retain(|&x| x != idx);
-                for peers in self.good_peers_by_service.values_mut() {
-                    peers.retain(|&x| x != idx);
                 }
             }
         }
@@ -1787,6 +1781,45 @@ mod test {
                 .values()
                 .all(|addr| matches!(addr.state, AddressState::Banned(_)))
         );
+    }
+
+    #[test]
+    fn test_update_state_removes_from_good_peers_by_service() {
+        let services =
+            ServiceFlags::WITNESS | ServiceFlags::NETWORK_LIMITED | service_flags::UTREEXO.into();
+
+        for next_state in [AddressState::Banned(u64::MAX), AddressState::NeverTried] {
+            let mut address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+            let addr = LocalAddress::new(
+                "8.8.8.8:38333".parse().unwrap(),
+                0,
+                AddressState::Tried(1),
+                services,
+                1,
+            );
+            address_man.push_addresses(&[addr]);
+
+            assert!(address_man.good_addresses.contains(&1));
+            assert!(
+                !address_man
+                    .get_addresses_by_service(service_flags::UTREEXO.into())
+                    .is_empty()
+            );
+
+            address_man.update_set_state(1, next_state);
+
+            assert!(!address_man.good_addresses.contains(&1));
+            assert!(
+                address_man
+                    .get_addresses_by_service(service_flags::UTREEXO.into())
+                    .is_empty()
+            );
+            assert!(
+                address_man
+                    .get_address_by_service(service_flags::UTREEXO.into())
+                    .is_none()
+            );
+        }
     }
 
     #[test]
