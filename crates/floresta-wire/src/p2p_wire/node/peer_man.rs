@@ -16,6 +16,7 @@ use floresta_common::service_flags_strings;
 use rand::distr::Distribution;
 use rand::distr::weighted::WeightedIndex;
 use rand::prelude::IteratorRandom;
+use rand::random;
 use rand::seq::IndexedRandom;
 use tracing::debug;
 use tracing::error;
@@ -1055,6 +1056,34 @@ where
         })
     }
 
+    /// Add a peer to the address manager returning whether it was added or not.
+    ///
+    /// Like Bitcoin Core's `addpeeraddress`, the address announces `NETWORK | WITNESS` and was
+    /// seen now. `NETWORK_LIMITED` is also set, since [`AddressMan::push_addresses`] requires it.
+    pub(crate) fn handle_add_peer_address(&mut self, addr: BitcoinSocketAddr, tried: bool) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let state = if tried {
+            AddressState::Tried(now)
+        } else {
+            AddressState::NeverTried
+        };
+
+        let services =
+            ServiceFlags::NETWORK | ServiceFlags::WITNESS | ServiceFlags::NETWORK_LIMITED;
+        let id = random::<u64>() as usize;
+        let local_addr = LocalAddress::new(addr.clone(), now, state, services, id);
+
+        self.address_man.push_addresses(&[local_addr]);
+
+        // `push_addresses` prunes the oldest entries when full, so a count delta can't tell
+        // whether this one was kept.
+        self.address_man.contains(id, &addr)
+    }
+
     // === ADDNODE ===
 
     /// Handles addnode-RPC `Add` requests, adding a new peer to the `added_peers` list. This means
@@ -1160,5 +1189,109 @@ where
         // Return true if exists or false if anything fails during connection
         // We allow V1 fallback iff the `v2` flag is not set
         self.open_connection(kind, local_address, !v2_transport)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bitcoin::Network;
+    use bitcoin::p2p::ServiceFlags;
+    use floresta_chain::ChainState;
+    use floresta_chain::FlatChainStore;
+
+    use crate::address_man::AddressMan;
+    use crate::address_man::AddressState;
+    use crate::address_man::LocalAddress;
+    use crate::address_man::ReachableNetworks;
+    use crate::bitcoin_socket_addr::BitcoinSocketAddr;
+    use crate::node::UtreexoNode;
+    use crate::node::running_ctx::RunningNode;
+    use crate::p2p_wire::tests::utils::SetupNodeArgs;
+    use crate::p2p_wire::tests::utils::setup_node;
+
+    type TestNode = UtreexoNode<Arc<ChainState<FlatChainStore>>, RunningNode>;
+
+    const ROUTABLE: &str = "8.8.8.8:8333";
+    const OTHER_ROUTABLE: &str = "8.8.4.4:8333";
+    const UNROUTABLE: &str = "192.168.0.1:8333";
+
+    fn address(address: &str) -> BitcoinSocketAddr {
+        address.parse().unwrap()
+    }
+
+    /// Builds a node whose address manager reaches IPv4 and holds at most `max_size` entries.
+    fn node_with_addrman(max_size: usize) -> TestNode {
+        let args = SetupNodeArgs::new(
+            Vec::new(),
+            false,
+            Network::Regtest,
+            format!("./tmp-db/{}.add_peer_address", rand::random::<u32>()),
+            0,
+        );
+
+        let mut node: TestNode = setup_node(args);
+        node.address_man = AddressMan::new(Some(max_size), &[ReachableNetworks::IPv4]);
+        node
+    }
+
+    #[test]
+    fn test_add_peer_address_new() {
+        let mut node = node_with_addrman(10);
+
+        assert!(node.handle_add_peer_address(address(ROUTABLE), false));
+
+        let ipv4 = node.address_man.get_connection_stats().ipv4;
+        assert_eq!((ipv4.new, ipv4.tried), (1, 0));
+    }
+
+    #[test]
+    fn test_add_peer_address_tried() {
+        let mut node = node_with_addrman(10);
+
+        assert!(node.handle_add_peer_address(address(ROUTABLE), true));
+
+        let ipv4 = node.address_man.get_connection_stats().ipv4;
+        assert_eq!((ipv4.new, ipv4.tried), (0, 1));
+    }
+
+    #[test]
+    fn test_add_peer_address_duplicate() {
+        let mut node = node_with_addrman(10);
+        assert!(node.handle_add_peer_address(address(ROUTABLE), false));
+
+        assert!(!node.handle_add_peer_address(address(ROUTABLE), true));
+
+        let ipv4 = node.address_man.get_connection_stats().ipv4;
+        assert_eq!((ipv4.new, ipv4.tried), (1, 0));
+    }
+
+    #[test]
+    fn test_add_peer_address_unroutable() {
+        let mut node = node_with_addrman(10);
+
+        assert!(!node.handle_add_peer_address(address(UNROUTABLE), false));
+
+        assert_eq!(node.address_man.get_connection_stats().ipv4.total(), 0);
+    }
+
+    #[test]
+    fn test_add_peer_address_full_addrman() {
+        let mut node = node_with_addrman(1);
+        let old = LocalAddress::new(
+            address(OTHER_ROUTABLE),
+            0,
+            AddressState::NeverTried,
+            ServiceFlags::WITNESS | ServiceFlags::NETWORK_LIMITED,
+            1,
+        );
+        node.address_man.push_addresses(&[old]);
+
+        // The new address is seen now, so the old one is pruned and the new one stays.
+        assert!(node.handle_add_peer_address(address(ROUTABLE), false));
+
+        assert!(!node.address_man.contains(1, &address(OTHER_ROUTABLE)));
+        assert_eq!(node.address_man.get_connection_stats().ipv4.total(), 1);
     }
 }

@@ -27,6 +27,17 @@ use floresta_proc_macro::enum_str_map;
 use serde::Deserialize;
 use serde::Serialize;
 
+/// The result of `addpeeraddress`, as in Bitcoin Core.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AddPeerAddress {
+    /// Whether the address was added to the address manager.
+    pub success: bool,
+
+    /// Why the address was not added, if it wasn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum GetRawTransactionRes {

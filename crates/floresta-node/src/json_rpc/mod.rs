@@ -19,4 +19,6 @@ mod blockchain;
 mod control;
 mod network;
 mod raw_transaction;
+#[cfg(test)]
+mod test_harness;
 mod wallet;

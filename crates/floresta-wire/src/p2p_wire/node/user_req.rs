@@ -200,6 +200,23 @@ where
                 return;
             }
 
+            UserRequest::AddPeerAddress {
+                peer_address,
+                tried,
+            } => {
+                let success = self.handle_add_peer_address(peer_address, tried);
+                // TODO(#1449): replace with `try_and_debug!` once floresta-common is bumped
+                if let Err(error) = responder.send(NodeResponse::AddPeerAddress(success)) {
+                    debug!(
+                        "{}: {} - AddPeerAddress responder dropped before reply: {:?}",
+                        line!(),
+                        file!(),
+                        error
+                    );
+                }
+                return;
+            }
+
             UserRequest::SendTransaction(transaction) => {
                 let txid = transaction.compute_txid();
                 let mut mempool = self.mempool.lock().await;

@@ -467,6 +467,13 @@ impl AddressMan {
             .as_secs()
     }
 
+    /// Returns whether the entry `id` is stored and holds `address`.
+    pub(crate) fn contains(&self, id: usize, address: &BitcoinSocketAddr) -> bool {
+        self.addresses
+            .get(&id)
+            .is_some_and(|stored| stored.address == *address)
+    }
+
     /// Add a new address to our list of known address
     pub fn push_addresses(&mut self, addresses: &[LocalAddress]) {
         for address in addresses {

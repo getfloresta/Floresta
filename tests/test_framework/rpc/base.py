@@ -338,6 +338,17 @@ class BaseRPC(ABC):
 
         return self.perform_request("addnode", params=[node, command, v2transport])
 
+    def addpeeraddress(
+        self, address: str, port: int | None = None, tried: bool = False
+    ) -> dict:
+        """
+        Add an address to the address manager, without connecting to it.
+
+        A `port` of None is sent as null, which florestad reads as the
+        network's default port and bitcoind refuses.
+        """
+        return self.perform_request("addpeeraddress", params=[address, port, tried])
+
     # pylint: disable=R0801
     def get_bestblockhash(self) -> str:
         """

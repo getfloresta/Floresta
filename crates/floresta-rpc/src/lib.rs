@@ -461,6 +461,87 @@ mod tests {
     }
 
     #[test]
+    fn test_add_peer_address() {
+        let (_proc, client) = start_florestad();
+
+        let addrman = |net: &str| {
+            let info = client.get_addrman_info().expect("rpc not working");
+            info.0[net].clone()
+        };
+
+        // Adding a new address with tried=false should succeed and create a "new" entry.
+        let ipv4_new_before = addrman("ipv4").new;
+        let res = client
+            .add_peer_address("8.8.4.4".into(), Some(8333), Some(false))
+            .expect("rpc not working");
+        let ipv4_new_after = addrman("ipv4").new;
+        assert!(res.success);
+        assert_eq!(res.error, None);
+        assert_eq!(ipv4_new_after, ipv4_new_before + 1);
+
+        // Adding a routable address as "tried" should create a "tried" entry.
+        let ipv4_tried_before = addrman("ipv4").tried;
+        let res = client
+            .add_peer_address("8.8.8.8".into(), Some(8333), Some(true))
+            .expect("rpc not working");
+        let ipv4_tried_after = addrman("ipv4").tried;
+        assert!(res.success);
+        assert_eq!(ipv4_tried_after, ipv4_tried_before + 1);
+
+        // Adding a duplicate should fail with Core's error and leave counts unchanged.
+        let res = client
+            .add_peer_address("8.8.8.8".into(), Some(8333), Some(false))
+            .expect("rpc not working");
+        let ipv4_after_duplicate = addrman("ipv4");
+        assert!(!res.success);
+        assert_eq!(res.error.as_deref(), Some("failed-adding-to-new"));
+        assert_eq!(ipv4_after_duplicate.new, ipv4_new_after);
+        assert_eq!(ipv4_after_duplicate.tried, ipv4_tried_after);
+
+        // An unroutable address is refused the same way.
+        let res = client
+            .add_peer_address("192.168.0.1".into(), Some(8333), Some(false))
+            .expect("rpc not working");
+        assert!(!res.success);
+        assert_eq!(res.error.as_deref(), Some("failed-adding-to-new"));
+
+        // Adding an address without a port should use the network default.
+        let res = client
+            .add_peer_address("1.1.1.1".into(), None, Some(false))
+            .expect("rpc not working");
+        assert!(res.success);
+
+        // IPv6 is accepted with or without brackets. A different port is a different entry.
+        for address in ["2001:4860:4860::8888", "[2001:4860:4860::8844]"] {
+            for port in [Some(8333), None] {
+                let ipv6_new_before = addrman("ipv6").new;
+                let res = client
+                    .add_peer_address(address.into(), port, Some(false))
+                    .expect("rpc not working");
+                let ipv6_new_after = addrman("ipv6").new;
+                assert!(res.success, "{address} {port:?}");
+                assert_eq!(ipv6_new_after, ipv6_new_before + 1, "{address} {port:?}");
+            }
+        }
+
+        // Onion: adding a valid .onion v3 address should succeed.
+        let onion_addr = "ejgeimjypsfuijpxzy5xpwmmjmkr4izwze6od5pw74csjglflib6nsid.onion";
+        let onion_new_before = addrman("onion").new;
+        let res = client
+            .add_peer_address(onion_addr.into(), Some(8333), Some(false))
+            .expect("rpc not working");
+        let onion_new_after = addrman("onion").new;
+        assert!(res.success);
+        assert_eq!(onion_new_after, onion_new_before + 1);
+
+        // Like Core, only an IP or onion literal: no port inside, no hostname, not empty.
+        for address in ["1.2.3.4:8333", "[2001:db8::1]:8333", "localhost", ""] {
+            let res = client.add_peer_address(address.into(), Some(8333), Some(false));
+            assert!(res.is_err(), "{address:?} was accepted");
+        }
+    }
+
+    #[test]
     fn test_get_network_info() {
         let (_proc, client) = start_florestad();
 
