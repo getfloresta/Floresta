@@ -888,10 +888,46 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         network: Network,
         assume_valid: AssumeValidArg,
     ) -> Result<Self, BlockchainError> {
-        if chainstore.load_height()?.is_some() {
-            return Self::load_chain_state(chainstore, network, assume_valid);
+        match chainstore.load_height()? {
+            Some(_) => Self::load_chain_state(chainstore, network, assume_valid),
+            None => {
+                let chainstate = Self::new(chainstore, network, assume_valid);
+                chainstate.recover_unsaved_headers()?;
+                Ok(chainstate)
+            }
         }
-        Ok(Self::new(chainstore, network, assume_valid))
+    }
+
+    /// Reindexes if headers were stored before the first flush, e.g. after a kill during
+    /// header sync. A loaded chain's integrity check already covers later flushes.
+    fn recover_unsaved_headers(&self) -> Result<(), BlockchainError> {
+        let (best_height, best_hash) = self.get_best_block()?;
+        // An error here (e.g. past the last slot) means nothing to recover.
+        let Some(next) = read_lock!(self)
+            .chainstore
+            .get_block_hash(best_height + 1)
+            .ok()
+            .flatten()
+        else {
+            return Ok(());
+        };
+
+        // Slots aren't cleared when a header leaves the chain, so skip stale ones.
+        let extends_tip = match self.get_disk_block_header(&next) {
+            Ok(
+                DiskBlockHeader::HeadersOnly(header, _)
+                | DiskBlockHeader::FullyValid(header, _)
+                | DiskBlockHeader::AssumedValid(header, _),
+            ) => header.prev_blockhash == best_hash,
+            _ => false,
+        };
+
+        if extends_tip {
+            warn!("Found headers past our saved best height {best_height}. Reindexing.");
+            self.reindex_chain()?;
+        }
+
+        Ok(())
     }
 
     /// Checks whether our database got a file-level corruption, and if so, reindex.
@@ -3551,5 +3587,78 @@ mod test {
                 "block {height} must stay `HeadersOnly`, but is stored as {header:?}",
             );
         }
+    }
+
+    #[test]
+    fn open_recovers_headers_stored_past_the_saved_height() {
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+        let headers: Vec<BlockHeader> = blocks[0]
+            .iter()
+            .map(|s| deserialize_hex::<Block>(s).unwrap().header)
+            .collect();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || FlatChainStoreConfig {
+            block_index_size: Some(DEFAULT_TEST_CHAINSTORE_SIZE),
+            headers_file_size: Some(DEFAULT_TEST_CHAINSTORE_SIZE),
+            fork_file_size: Some(TEST_FORK_FILE_SIZE),
+            cache_size: Some(10),
+            file_permission: Some(0o660),
+            path: dir.path().to_path_buf(),
+        };
+        let open = || {
+            ChainState::open(
+                FlatChainStore::new(config()).unwrap(),
+                Network::Regtest,
+                AssumeValidArg::Hardcoded,
+            )
+            .unwrap()
+        };
+
+        // Killed before the first flush: no height was ever saved
+        let chain = open();
+        for header in &headers[..5] {
+            chain.accept_header(*header).unwrap();
+        }
+        drop(chain);
+        assert_eq!(open().get_height().unwrap(), 5);
+
+        // Killed after a flush: the saved height lags behind the stored headers. The
+        // integrity check recovers this one, not `recover_unsaved_headers`
+        let chain = open();
+        chain.flush().unwrap();
+        for header in &headers[5..] {
+            chain.accept_header(*header).unwrap();
+        }
+        drop(chain);
+        assert_eq!(open().get_height().unwrap(), headers.len() as u32);
+    }
+
+    #[test]
+    fn recover_unsaved_headers_ignores_a_stale_slot_above_the_tip() {
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+        let header = |s: &&str| deserialize_hex::<Block>(s).unwrap().header;
+
+        // 10 main headers, plus 4 fork headers from block 5 for an alternative tip
+        for h in blocks[0].iter().map(header) {
+            chain.accept_header(h).unwrap();
+        }
+        for h in blocks[1][..4].iter().map(header) {
+            chain.accept_header(h).unwrap();
+        }
+
+        // Invalidating block 10 leaves its header in the main slot above the tip
+        chain
+            .invalidate_block(header(&blocks[0][9]).block_hash())
+            .unwrap();
+        assert_eq!(chain.get_chain_tips().unwrap().len(), 2);
+
+        // A reindex would rebuild the best chain and drop the alternative tip
+        chain.recover_unsaved_headers().unwrap();
+        assert_eq!(chain.get_height().unwrap(), 9);
+        assert_eq!(chain.get_chain_tips().unwrap().len(), 2);
     }
 }
