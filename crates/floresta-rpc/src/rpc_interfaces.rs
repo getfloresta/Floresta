@@ -164,6 +164,9 @@ pub trait NetworkRpc {
     /// Returns information about the network we're connected to
     fn get_network_info(&self) -> Result<GetNetworkInfo, Self::Error>;
 
+    #[doc = include_str!("../../../doc/rpc/getaddednodeinfo.md")]
+    fn get_added_node_info(&self, node: Option<String>) -> Result<GetAddedNodeInfo, Self::Error>;
+
     /// Returns address manager statistics broken down by network.
     #[doc = include_str!("../../../doc/rpc/getaddrmaninfo.md")]
     fn get_addrman_info(&self) -> Result<GetAddrManInfo, Self::Error>;
@@ -249,6 +252,7 @@ pub enum RpcMethods {
     // Network
     AddNode,
     DisconnectNode,
+    GetAddedNodeInfo,
     GetAddrManInfo,
     GetConnectionCount,
     GetNetworkInfo,
