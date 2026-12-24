@@ -723,6 +723,7 @@ where
             | BlockValidationErrors::NonFinalTransaction
             | BlockValidationErrors::CoinbaseNotMatured
             | BlockValidationErrors::BadRelativeLockTime
+            | BlockValidationErrors::TimeTooOld
             | BlockValidationErrors::DuplicateInput => {
                 self.context.abort_height = Some(height);
                 try_and_log!(self.chain.invalidate_block(block_hash));
@@ -739,8 +740,11 @@ where
             // No proofs involved in SwiftSync (we use implicit deletion instead)
             BlockValidationErrors::InvalidUtreexoProof => {}
 
+            // Header-only errors: `connect_block` never returns them, so this should never
+            // happen either.
             BlockValidationErrors::BlockExtendsAnOrphanChain
-            | BlockValidationErrors::BlockDoesntExtendTip => {
+            | BlockValidationErrors::BlockDoesntExtendTip
+            | BlockValidationErrors::TimeTooNew(_) => {
                 // The SwiftSync blocks are from our best chain, so this should never happen.
                 error!("BUG: block {block_hash} from peer {peer} returned: {e:?}");
                 return Ok(());
