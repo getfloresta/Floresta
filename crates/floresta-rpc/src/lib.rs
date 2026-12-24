@@ -208,9 +208,11 @@ mod cookie_file_tests {
 ))]
 mod tests {
     use core::str::FromStr;
+    use std::ffi::OsString;
     use std::fs;
     use std::net::TcpListener;
     use std::path::Path;
+    use std::path::PathBuf;
     use std::process::Child;
     use std::process::Command;
     use std::process::Stdio;
@@ -242,6 +244,174 @@ mod tests {
         }
     }
 
+    fn workspace_root() -> PathBuf {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| manifest_dir.join("../.."))
+    }
+
+    fn current_exe_target_dir() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let deps_dir = exe.parent()?;
+        if deps_dir.file_name() != Some(std::ffi::OsStr::new("deps")) {
+            return None;
+        }
+        let profile_dir = deps_dir.parent()?;
+        profile_dir.parent().map(Path::to_path_buf)
+    }
+
+    fn paths_match(a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+
+    fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+        if !paths
+            .iter()
+            .any(|existing| paths_match(existing, &candidate))
+        {
+            paths.push(candidate);
+        }
+    }
+
+    fn locate_florestad() -> PathBuf {
+        let root = workspace_root();
+        let current_dir = std::env::current_dir().ok();
+        let exe_target_dir = current_exe_target_dir();
+
+        let path = locate_florestad_with(
+            std::env::var_os("FLORESTAD_EXE").or_else(|| std::env::var_os("FLORESTAD_PATH")),
+            std::env::var_os("CARGO_TARGET_DIR"),
+            &root,
+            current_dir.as_deref(),
+            exe_target_dir.as_deref(),
+        );
+
+        println!("Using florestad at: {}", path.display());
+        path
+    }
+
+    fn locate_florestad_with(
+        explicit: Option<OsString>,
+        cargo_target_dir: Option<OsString>,
+        root: &Path,
+        current_dir: Option<&Path>,
+        exe_target_dir: Option<&Path>,
+    ) -> PathBuf {
+        if let Some(explicit) = explicit {
+            let path = PathBuf::from(explicit);
+
+            let resolved = if path.is_file() {
+                path
+            } else if path.is_relative() {
+                if let Some(cwd_path) = current_dir
+                    .map(|cwd| cwd.join(&path))
+                    .filter(|p| p.is_file())
+                {
+                    cwd_path
+                } else if root.join(&path).is_file() {
+                    root.join(path)
+                } else {
+                    panic!(
+                        "Configured florestad binary not found: {} \
+                         (FLORESTAD_EXE or FLORESTAD_PATH)",
+                        path.display()
+                    );
+                }
+            } else {
+                panic!(
+                    "Configured florestad binary not found: {} \
+                     (FLORESTAD_EXE or FLORESTAD_PATH)",
+                    path.display()
+                );
+            };
+
+            return resolved;
+        }
+
+        let mut target_dirs = Vec::new();
+        match cargo_target_dir {
+            Some(dir) => {
+                let path = PathBuf::from(dir);
+
+                if path.is_absolute() {
+                    push_unique_path(&mut target_dirs, path);
+                } else {
+                    let root_candidate = root.join(&path);
+                    let cwd_candidate = current_dir.map(|cwd| cwd.join(&path));
+
+                    if let Some(exe_dir) = exe_target_dir {
+                        if cwd_candidate
+                            .as_ref()
+                            .is_some_and(|cwd| paths_match(exe_dir, cwd))
+                        {
+                            if let Some(cwd) = cwd_candidate.as_ref() {
+                                push_unique_path(&mut target_dirs, cwd.clone());
+                            }
+                        } else if paths_match(exe_dir, &root_candidate) {
+                            push_unique_path(&mut target_dirs, root_candidate.clone());
+                        } else if exe_dir.ends_with(&path) {
+                            push_unique_path(&mut target_dirs, exe_dir.to_path_buf());
+                        }
+                    }
+
+                    push_unique_path(&mut target_dirs, root_candidate);
+                    if let Some(cwd) = cwd_candidate {
+                        push_unique_path(&mut target_dirs, cwd);
+                    }
+                }
+            }
+            None => {
+                push_unique_path(&mut target_dirs, root.join("target"));
+                if let Some(exe_dir) = exe_target_dir {
+                    push_unique_path(&mut target_dirs, exe_dir.to_path_buf());
+                }
+            }
+        }
+
+        let bin_name = if cfg!(windows) {
+            "florestad.exe"
+        } else {
+            "florestad"
+        };
+
+        let mut checked_paths = Vec::new();
+        for target_dir in target_dirs {
+            let debug_path = target_dir.join("debug").join(bin_name);
+            if debug_path.is_file() {
+                return debug_path;
+            }
+            checked_paths.push(debug_path);
+
+            let release_path = target_dir.join("release").join(bin_name);
+            if release_path.is_file() {
+                return release_path;
+            }
+            checked_paths.push(release_path);
+        }
+
+        let checked = checked_paths
+            .iter()
+            .map(|p| format!("  - {}", p.display()))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        panic!(
+            "Could not locate florestad binary.\n\
+             Checked paths:\n{checked}\n\
+             Build it with `cargo build --bin florestad` \
+             or set FLORESTAD_EXE."
+        );
+    }
+
     /// A helper function for tests.
     ///
     /// This function will start a florestad process and return a client that can be used to
@@ -256,15 +426,7 @@ mod tests {
         // CARGO_MANIFEST_DIR is always floresta-cli's directory; PWD changes based on where the
         // command is executed.
         let root = format!("{}/../..", env!("CARGO_MANIFEST_DIR"));
-        let release_path = format!("{root}/target/release/florestad");
-        let debug_path = format!("{root}/target/debug/florestad");
-
-        let release_found = Path::new(&release_path).try_exists().unwrap();
-        // If release target not found, default to the debug path
-        let florestad_path = match release_found {
-            true => release_path,
-            false => debug_path,
-        };
+        let florestad_path = locate_florestad();
 
         // Makes a temporary directory to store the chain db, TLS certificate, logs, etc.
         let test_code = rand::random::<u64>();
@@ -292,7 +454,12 @@ mod tests {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()
-            .unwrap_or_else(|e| panic!("Couldn't launch florestad at {florestad_path}: {e}"));
+            .unwrap_or_else(|e| {
+                panic!(
+                    "Couldn't launch florestad at {}: {e}",
+                    florestad_path.display()
+                )
+            });
 
         // florestad writes the cookie file before binding the RPC port, so poll
         // for it to appear and use it to authenticate the test client.
@@ -548,6 +715,224 @@ mod tests {
         let rpc_info = client.get_rpc_info().unwrap();
         // Just check it returns something without error
         let _ = rpc_info;
+    }
+
+    #[test]
+    fn test_locate_florestad_explicit_override() {
+        let test_code = rand::random::<u64>();
+        let temp_dir = std::env::temp_dir().join(format!("floresta_test_{test_code}"));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let fake_bin = temp_dir.join("fake_florestad");
+        fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let root = temp_dir.join("workspace");
+        let resolved = locate_florestad_with(
+            Some(fake_bin.as_os_str().to_os_string()),
+            None,
+            &root,
+            None,
+            None,
+        );
+        assert_eq!(resolved, fake_bin);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_locate_florestad_explicit_override_relative_to_root() {
+        let test_code = rand::random::<u64>();
+        let temp_dir = std::env::temp_dir().join(format!("floresta_test_{test_code}"));
+        let root = temp_dir.join("workspace");
+        let custom_bin_dir = root.join("custom_bin");
+        fs::create_dir_all(&custom_bin_dir).unwrap();
+
+        let fake_bin = custom_bin_dir.join("florestad");
+        fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let resolved = locate_florestad_with(
+            Some(std::ffi::OsString::from("custom_bin/florestad")),
+            None,
+            &root,
+            None,
+            None,
+        );
+        assert_eq!(resolved, fake_bin);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    #[should_panic(expected = "Configured florestad binary not found")]
+    fn test_locate_florestad_explicit_override_nonexistent() {
+        let test_code = rand::random::<u64>();
+        let temp_dir = std::env::temp_dir().join(format!("floresta_test_{test_code}"));
+        let missing_bin = temp_dir.join("nonexistent_florestad");
+
+        let root = temp_dir.join("workspace");
+        locate_florestad_with(
+            Some(missing_bin.as_os_str().to_os_string()),
+            None,
+            &root,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    fn test_locate_florestad_cargo_target_dir() {
+        let test_code = rand::random::<u64>();
+        let temp_dir = std::env::temp_dir().join(format!("floresta_test_{test_code}"));
+        let custom_target = temp_dir.join("custom_target");
+        let debug_dir = custom_target.join("debug");
+        fs::create_dir_all(&debug_dir).unwrap();
+
+        let bin_name = if cfg!(windows) {
+            "florestad.exe"
+        } else {
+            "florestad"
+        };
+        let fake_debug_bin = debug_dir.join(bin_name);
+        fs::write(&fake_debug_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let root = temp_dir.join("workspace");
+        let resolved = locate_florestad_with(
+            None,
+            Some(custom_target.as_os_str().to_os_string()),
+            &root,
+            None,
+            None,
+        );
+        assert_eq!(resolved, fake_debug_bin);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_locate_florestad_workspace_root_relative_cargo_target_dir() {
+        let test_code = rand::random::<u64>();
+        let temp_dir = std::env::temp_dir().join(format!("floresta_test_{test_code}"));
+        let root = temp_dir.join("workspace");
+        let member_dir = root.join("crates/floresta-rpc");
+        let target_dir = root.join("target");
+        let debug_dir = target_dir.join("debug");
+        fs::create_dir_all(&member_dir).unwrap();
+        fs::create_dir_all(&debug_dir).unwrap();
+
+        let bin_name = if cfg!(windows) {
+            "florestad.exe"
+        } else {
+            "florestad"
+        };
+        let built_bin = debug_dir.join(bin_name);
+        fs::write(&built_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let resolved = locate_florestad_with(
+            None,
+            Some(OsString::from("target")),
+            &root,
+            Some(&member_dir),
+            Some(&target_dir),
+        );
+        assert_eq!(resolved, built_bin);
+
+        let resolved_without_exe_hint = locate_florestad_with(
+            None,
+            Some(OsString::from("target")),
+            &root,
+            Some(&member_dir),
+            None,
+        );
+        assert_eq!(resolved_without_exe_hint, built_bin);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_locate_florestad_member_dir_relative_cargo_target_dir() {
+        let test_code = rand::random::<u64>();
+        let temp_dir = std::env::temp_dir().join(format!("floresta_test_{test_code}"));
+        let root = temp_dir.join("workspace");
+        let member_dir = root.join("crates/floresta-rpc");
+        let root_target = root.join("custom_target");
+        let member_target = member_dir.join("custom_target");
+        fs::create_dir_all(root_target.join("debug")).unwrap();
+        fs::create_dir_all(member_target.join("debug")).unwrap();
+
+        let bin_name = if cfg!(windows) {
+            "florestad.exe"
+        } else {
+            "florestad"
+        };
+        let root_bin = root_target.join("debug").join(bin_name);
+        let member_bin = member_target.join("debug").join(bin_name);
+        fs::write(&root_bin, b"root").unwrap();
+        fs::write(&member_bin, b"member").unwrap();
+
+        // When invoked from the member directory, exe_target_dir selects its target directory.
+        let resolved = locate_florestad_with(
+            None,
+            Some(OsString::from("custom_target")),
+            &root,
+            Some(&member_dir),
+            Some(&member_target),
+        );
+        assert_eq!(resolved, member_bin);
+
+        // Without a root-level binary or exe_target_dir hint, member-relative fallback still works.
+        fs::remove_file(&root_bin).unwrap();
+        let resolved_fallback = locate_florestad_with(
+            None,
+            Some(OsString::from("custom_target")),
+            &root,
+            Some(&member_dir),
+            None,
+        );
+        assert_eq!(resolved_fallback, member_bin);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_locate_florestad_prefers_debug_over_release() {
+        let test_code = rand::random::<u64>();
+        let temp_dir = std::env::temp_dir().join(format!("floresta_test_{test_code}"));
+        let target_dir = temp_dir.join("target");
+        let debug_dir = target_dir.join("debug");
+        let release_dir = target_dir.join("release");
+        fs::create_dir_all(&debug_dir).unwrap();
+        fs::create_dir_all(&release_dir).unwrap();
+
+        let bin_name = if cfg!(windows) {
+            "florestad.exe"
+        } else {
+            "florestad"
+        };
+        let debug_bin = debug_dir.join(bin_name);
+        let release_bin = release_dir.join(bin_name);
+
+        fs::write(&release_bin, b"release").unwrap();
+        fs::write(&debug_bin, b"debug").unwrap();
+
+        // When both exist, debug is preferred
+        let resolved = locate_florestad_with(None, None, &temp_dir, None, None);
+        assert_eq!(resolved, debug_bin);
+
+        // When only release exists, release is returned
+        fs::remove_file(&debug_bin).unwrap();
+        let resolved = locate_florestad_with(None, None, &temp_dir, None, None);
+        assert_eq!(resolved, release_bin);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    #[should_panic(expected = "Could not locate florestad binary.")]
+    fn test_locate_florestad_missing_panics_with_paths() {
+        let test_code = rand::random::<u64>();
+        let temp_dir = std::env::temp_dir().join(format!("floresta_test_{test_code}"));
+        let root = temp_dir.join("workspace");
+        locate_florestad_with(None, None, &root, None, None);
     }
 }
 

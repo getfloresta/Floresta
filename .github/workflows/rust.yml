@@ -118,6 +118,16 @@ jobs:
         run: ./contrib/feature_matrix.sh test --verbose
         shell: bash # Ensure the script runs using bash on all platforms
 
+      # Verify workspace-root floresta-rpc tests locate florestad with a relative CARGO_TARGET_DIR
+      - name: Run floresta-rpc tests with relative CARGO_TARGET_DIR
+        if: matrix.os != 'windows-latest'
+        env:
+          CARGO_TARGET_DIR: target
+        run: |
+          cargo test --release -p floresta-rpc --lib -- test_locate --nocapture
+          cargo test --release -p floresta-rpc --lib -- tests::test_uptime --nocapture
+        shell: bash
+
       # Save cache only if the previous steps succeeded and there was not an exact cache key match
       # This happens everytime we modify any `cargo.lock` or `cargo.toml`, or each two weeks (caching recent changes)
       - name: Save Rust cache
