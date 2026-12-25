@@ -679,6 +679,12 @@ where
         let fork = self.chain.get_fork_point(other_tip)?;
         let fork_height = self.chain.get_block_height(&fork)?.unwrap_or(0);
 
+        // Every chain has the same genesis. There's nothing to validate, and we must never
+        // invalidate it.
+        if fork_height == 0 {
+            return Ok(());
+        }
+
         let peers = self
             .peer_by_service
             .get(&service_flags::UTREEXO.into())

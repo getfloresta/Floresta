@@ -21,7 +21,6 @@ extern crate alloc;
 
 use alloc::borrow::ToOwned;
 use alloc::fmt::format;
-use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -434,9 +433,9 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
                 }
             }
         }
-        Err(BlockchainError::InvalidTip(
-            "Couldn't find a fork point".to_string(),
-        ))
+
+        // Every branch shares genesis, so it's always a valid fork point
+        Ok(header)
     }
 
     /// Returns the acc we must validate from after reorging, given the new `validation_index`.
@@ -457,11 +456,23 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
 
     // This method should only be called after we validate the new branch
     fn reorg(&self, new_tip: BlockHeader) -> Result<(), BlockchainError> {
-        let current_best_block = self.get_block_header(&self.get_best_block()?.1)?;
+        let (best_height, best_hash) = self.get_best_block()?;
+        let current_best_block = self.get_block_header(&best_hash)?;
         let fork_point = self.find_fork_point(&new_tip)?;
+        let fork_height = self
+            .get_block_height(&fork_point.block_hash())?
+            .ok_or(BlockchainError::BlockNotPresent)?;
 
         let validation_index = self.get_last_valid_block(&new_tip)?;
         let depth = self.get_chain_depth(&new_tip)?;
+
+        // Every block we abandon becomes a fork header, and the new tip may not be stored yet. Make
+        // room for all of them before changing anything, so we don't run out of space halfway
+        // through the reorg.
+        let abandoned = best_height.saturating_sub(fork_height);
+        write_lock!(self)
+            .chainstore
+            .prepare_reorg(abandoned, new_tip.block_hash(), depth)?;
 
         if self.is_assumed(&validation_index)? {
             return self.drop_assumption(&new_tip, &current_best_block, &fork_point, depth);
@@ -590,13 +601,12 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
         }
         // If the new branch has less work, we just store it as an alternative branch
         // that might become the best chain in the future.
-        self.push_alt_tip(&branch_tip)?;
-
         let parent_height = self.get_ancestor(&branch_tip)?.try_height()?;
 
         self.update_header(&DiskBlockHeader::InFork(branch_tip, parent_height + 1))?;
 
-        Ok(())
+        // Only track the tip once its header is stored
+        self.push_alt_tip(&branch_tip)
     }
 
     /// Stores a new tip for a branch that is not the best one
@@ -1624,10 +1634,11 @@ impl<PersistedState: ChainStore> UpdatableChainstate for ChainState<PersistedSta
             let height = best_block.0 + 1;
             trace!("Header builds on top of our best chain");
 
-            write_lock!(self).best_block.new_block(block_hash, height);
             let disk_header = DiskBlockHeader::HeadersOnly(header, height);
 
+            // Only move our tip once its header is stored
             self.update_header_and_index(&disk_header, block_hash, height)?;
+            write_lock!(self).best_block.new_block(block_hash, height);
         } else {
             debug!("Header not in the best chain");
 

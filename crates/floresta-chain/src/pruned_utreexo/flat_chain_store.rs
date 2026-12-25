@@ -107,6 +107,7 @@ use crate::ChainStoreWarning;
 use crate::ChainstoreError;
 use crate::DiskBlockHeader;
 use crate::MAX_ACCUMULATOR_SIZE;
+use crate::extensions::WorkExt;
 
 /// Converts a standard I/O error into a [`ChainstoreError::Other`]
 impl From<std::io::Error> for ChainstoreError {
@@ -163,10 +164,10 @@ pub struct FlatChainStoreConfig {
     /// This is the permission we give to all the files we create. The default value is 0o660
     pub file_permission: Option<u32>,
 
-    /// The size of the fork headers file map, in headers
+    /// The initial size of the fork headers file map, in headers
     ///
     /// This store keeps headers that are not in our main chain, but may be needed sometime. The
-    /// default value is having space for 10,000 blocks.
+    /// default value is having space for 10,000 blocks. The file grows if we need more than that.
     ///
     /// We compute the actual capacity by rounding the requested size up to the next power of two.
     pub fork_file_size: Option<usize>,
@@ -193,6 +194,19 @@ const DEFAULT_BLOCK_INDEX_SIZE: usize = 10_000_000;
 
 /// Default size of the LRU cache, in blocks
 const DEFAULT_CACHE_SIZE: usize = 10_000;
+
+/// New low-work fork headers are refused once we use `index_capacity / LOW_WORK_FORK_SHARE` slots
+/// of the fork headers file
+const LOW_WORK_FORK_SHARE: usize = 16;
+
+/// Any new fork header is refused once we use `index_capacity / MAX_FORK_SHARE` slots of the fork
+/// headers file. The rest of the block index is kept for the main chain.
+const MAX_FORK_SHARE: usize = 2;
+
+/// A header is low-work if it has less than `1 / LOW_WORK_FACTOR` of our best block's work. The
+/// difficulty changes by at most a factor of 4 per retarget, so headers from a competing branch
+/// that is up to two retargets apart are not low-work.
+const LOW_WORK_FACTOR: u32 = 16;
 
 impl FlatChainStoreConfig {
     /// Creates a new configuration with the default values
@@ -414,15 +428,20 @@ impl BlockIndex {
     /// After accepting a new block, this should be updated to record its position in the chain.
     /// Returns true if the position was empty, and false if it was occupied (meaning we are
     /// rewriting an existing entry).
+    ///
+    /// If `has_room` is false we can only rewrite existing entries, and adding a new one fails.
     unsafe fn set_index_for_hash(
         &self,
         hash: BlockHash,
         index: Index,
+        has_room: bool,
         get_header_by_index: impl Fn(Index) -> Result<Option<HashedDiskHeader>, ChainstoreError>,
     ) -> Result<bool, ChainstoreError> {
         let pos = unsafe { self.hash_map_find_pos(hash, get_header_by_index) }?;
 
         match pos {
+            IndexBucket::Empty { .. } if !has_room => Err(ChainstoreError::FullIndex),
+
             IndexBucket::Empty { ptr } => {
                 unsafe { ptr.write(index) }
                 Ok(true)
@@ -747,29 +766,35 @@ impl FlatChainStore {
         })
     }
 
-    /// Adds a new entry into the block index, given a block hash and its `Index`
+    /// Whether the block index can't take any new entry. We always keep one bucket empty, so that
+    /// looking up a hash we don't have finishes.
+    unsafe fn is_index_full(&self) -> Result<bool, ChainstoreError> {
+        let metadata = unsafe { self.get_metadata() }?;
+
+        Ok(metadata.block_index_occupancy + 1 >= metadata.index_capacity)
+    }
+
+    /// Adds an entry into the block index, or updates it, given a block hash and its `Index`
     ///
     /// This is the only place where we should call `BlockIndex.set_index_for_hash`. Increments
-    /// occupancy only if the entry is new; errors if the index map is full.
+    /// occupancy only if the entry is new; errors if the entry is new and the index map is full.
+    /// Existing entries can always be updated, as a reorg depends on it.
     unsafe fn add_index_entry(
         &mut self,
         hash: BlockHash,
         index: Index,
     ) -> Result<(), ChainstoreError> {
-        let metadata = unsafe { self.get_metadata() }?;
-        let next_occupancy = metadata.block_index_occupancy + 1;
-        if next_occupancy >= metadata.index_capacity {
-            return Err(ChainstoreError::FullIndex);
-        }
+        let has_room = !unsafe { self.is_index_full() }?;
         let is_new = unsafe {
-            self.block_index.set_index_for_hash(hash, index, |index| {
-                self.get_disk_header(index).map(|opt| opt.copied())
-            })?
+            self.block_index
+                .set_index_for_hash(hash, index, has_room, |index| {
+                    self.get_disk_header(index).map(|opt| opt.copied())
+                })?
         };
         // Only increment the index occupancy if this is a new entry, i.e., a new block. Otherwise,
         // if this is a reorg, the occupancy is kept the same as we just overwrite indexes.
         if is_new {
-            unsafe { self.get_metadata_mut() }?.block_index_occupancy = next_occupancy;
+            unsafe { self.get_metadata_mut() }?.block_index_occupancy += 1;
         }
         Ok(())
     }
@@ -1051,6 +1076,84 @@ impl FlatChainStore {
         Ok(())
     }
 
+    /// Whether we can store one more fork header
+    ///
+    /// Each new fork header takes a bucket of the block index, which the main chain also needs, and
+    /// low-work headers are cheap to produce. We therefore limit how many we keep, and stop taking
+    /// low-work ones first, so they can't use up the space that an ordinary fork needs.
+    ///
+    /// The limits use the allocated slots of the fork headers file, including stale copies, as a
+    /// conservative proxy for index pressure.
+    ///
+    /// A header that is already indexed is always accepted: it doesn't take a new bucket, and
+    /// refusing it would make a reorg fail.
+    unsafe fn can_store_fork(&self, header: &DiskBlockHeader) -> Result<bool, ChainstoreError> {
+        let metadata = unsafe { self.get_metadata() }?;
+        let fork_count = metadata.fork_count as usize;
+
+        if fork_count < metadata.index_capacity / LOW_WORK_FORK_SHARE {
+            return Ok(true);
+        }
+
+        if unsafe { self.get_header_by_hash(header.block_hash()) }?.is_some() {
+            return Ok(true);
+        }
+
+        if fork_count >= metadata.index_capacity / MAX_FORK_SHARE {
+            return Ok(false);
+        }
+
+        // This is the best block as of the last flush, so we may not have one yet
+        let best_block = unsafe { self.get_header_by_hash(metadata.best_block) }?;
+        let Some(best_block) = best_block else {
+            return Ok(true);
+        };
+
+        match header.work().multiply_work_by_u32(LOW_WORK_FACTOR) {
+            Ok(work) => Ok(work >= best_block.work()),
+            // More work than we can represent
+            Err(_) => Ok(true),
+        }
+    }
+
+    /// Makes sure the fork headers file has space for `additional` headers, growing it if needed
+    unsafe fn reserve_fork_slots(&mut self, additional: usize) -> Result<(), ChainstoreError> {
+        let metadata = unsafe { self.get_metadata() }?;
+        let old_size = metadata.fork_file_size;
+        let needed = metadata.fork_count as usize + additional;
+        if needed <= old_size {
+            return Ok(());
+        }
+
+        let new_size = Self::truncate_to_pow2(needed);
+        let new_file_size = new_size * size_of::<HashedDiskHeader>();
+
+        self.fork_headers.flush()?;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.datadir.join("fork_headers.bin"))?;
+        file.set_len(new_file_size as u64)?;
+        // The new length must be on disk before the metadata that depends on it
+        file.sync_all()?;
+
+        let new_map = unsafe { MmapOptions::default().len(new_file_size).map_mut(&file) }?;
+
+        // `FlatChainStore::new` sets the file length from the metadata. Persist the new size before
+        // using the new slots, or we could truncate them after a crash.
+        unsafe { self.get_metadata_mut() }?.fork_file_size = new_size;
+        if let Err(e) = self.metadata.flush() {
+            // We still have the old map, so the size must match it
+            unsafe { self.get_metadata_mut() }?.fork_file_size = old_size;
+            return Err(e.into());
+        }
+        self.fork_headers = new_map;
+
+        info!("Grew the fork headers file to {new_size} headers");
+        Ok(())
+    }
+
     /// Saves a block that is not in our main chain
     ///
     /// If called for a reorg, we must make sure that the chain is marked as inactive **before**
@@ -1089,6 +1192,11 @@ impl FlatChainStore {
     /// that points to the main chain position where it originally was. This will never be used
     /// again, but will occupy a position in the index. Increasing the load factor for no reason.
     unsafe fn save_fork_block(&mut self, header: DiskBlockHeader) -> Result<(), ChainstoreError> {
+        if !unsafe { self.can_store_fork(&header) }? {
+            return Err(ChainstoreError::FullIndex);
+        }
+        unsafe { self.reserve_fork_slots(1) }?;
+
         let fork_blocks = unsafe { self.get_metadata() }?.fork_count;
         let index = Index::new_fork(fork_blocks)?;
         let pos = unsafe { self.get_disk_header_mut(index) }?;
@@ -1274,9 +1382,6 @@ impl ChainStore for FlatChainStore {
     }
 
     fn save_header(&mut self, header: &DiskBlockHeader) -> Result<(), Self::Error> {
-        let cache = self.get_cache_mut();
-        cache?.put(header.block_hash(), *header);
-
         let result = match header {
             DiskBlockHeader::FullyValid(_, _)
             | DiskBlockHeader::HeadersOnly(_, _)
@@ -1291,8 +1396,35 @@ impl ChainStore for FlatChainStore {
         if matches!(result, Err(ChainstoreError::FullIndex)) {
             self.try_push_warning(ChainStoreWarning::HeaderStorageFull);
         }
+        result?;
 
-        result
+        // Only cache what we have actually stored
+        self.get_cache_mut()?.put(header.block_hash(), *header);
+
+        Ok(())
+    }
+
+    fn prepare_reorg(
+        &mut self,
+        abandoned: u32,
+        new_tip: BlockHash,
+        new_height: u32,
+    ) -> Result<(), Self::Error> {
+        // The new branch must fit in the headers file
+        if new_height as usize >= unsafe { self.get_metadata() }?.headers_file_size {
+            self.try_push_warning(ChainStoreWarning::HeaderStorageFull);
+            return Err(ChainstoreError::FullIndex);
+        }
+
+        // Everything but the new tip is already indexed, and can be updated even if the index is
+        // full
+        let index_full = unsafe { self.is_index_full() }?;
+        if index_full && unsafe { self.get_header_by_hash(new_tip) }?.is_none() {
+            self.try_push_warning(ChainStoreWarning::BlockIndexFull);
+            return Err(ChainstoreError::FullIndex);
+        }
+
+        unsafe { self.reserve_fork_slots(abandoned as usize) }
     }
 
     fn get_block_hash(&self, height: u32) -> Result<Option<BlockHash>, Self::Error> {
@@ -1308,6 +1440,11 @@ impl ChainStore for FlatChainStore {
 
         if matches!(result, Err(ChainstoreError::FullIndex)) {
             self.try_push_warning(ChainStoreWarning::BlockIndexFull);
+        }
+
+        if result.is_err() {
+            // `save_header` cached this header, but we can't find it without the index
+            self.get_cache_mut()?.pop(&hash);
         }
 
         result
@@ -2178,9 +2315,14 @@ mod tests {
             .expect("pre-populate headers slot 0");
 
         // Hash distinct from the genesis header at slot 0 → genuinely new entry, occupancy 0→1.
-        let hash_a = BlockHash::from_byte_array([0x01; 32]);
+        // The next inserts may probe this bucket, so the header it points at must exist.
+        let mut header_a = genesis.header;
+        header_a.nonce += 1;
         store
-            .update_block_index(1, hash_a)
+            .save_header(&DiskBlockHeader::HeadersOnly(header_a, 1))
+            .expect("populate headers slot 1");
+        store
+            .update_block_index(1, header_a.block_hash())
             .expect("first insert should succeed");
 
         // Second insert: occupancy 1 + 1 = 2 >= index_capacity=2, FullIndex fires.

@@ -149,6 +149,22 @@ pub trait ChainStore {
     /// the data we save.
     fn save_header(&mut self, header: &DiskBlockHeader) -> Result<(), Self::Error>;
 
+    /// Makes sure we have space for a reorg to `new_tip`, which will be at `new_height` and turns
+    /// `abandoned` main chain headers into fork headers.
+    ///
+    /// This is called before a reorg changes anything, so a store that can't hold the abandoned
+    /// branch or the new tip must fail here, and not halfway through the reorg. The new tip may not
+    /// be stored yet, but all its ancestors are. Stores that don't have a fixed capacity can use
+    /// the default implementation, which does nothing.
+    fn prepare_reorg(
+        &mut self,
+        _abandoned: u32,
+        _new_tip: BlockHash,
+        _new_height: u32,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Returns the block hash for a given height.
     fn get_block_hash(&self, height: u32) -> Result<Option<BlockHash>, Self::Error>;
 
