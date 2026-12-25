@@ -73,7 +73,10 @@ where
         let mut blocks = Vec::with_capacity(SyncNode::BLOCKS_PER_GETDATA);
         for _ in 0..SyncNode::BLOCKS_PER_GETDATA {
             let next_height = self.last_block_request + 1;
-            let validation_index = self.chain.get_validation_index().unwrap();
+            let Ok(validation_index) = self.chain.get_validation_index() else {
+                error!("Failed to get validation index");
+                return;
+            };
             if next_height <= validation_index {
                 self.last_block_request = validation_index;
             }
@@ -155,7 +158,13 @@ where
     pub async fn run(mut self, done_cb: impl FnOnce(&Chain)) -> Self {
         info!("Starting sync node...");
         self.chain.update_ibd(IBDState::ProofSync);
-        self.last_block_request = self.chain.get_validation_index().unwrap();
+        self.last_block_request = match self.chain.get_validation_index() {
+            Ok(idx) => idx,
+            Err(e) => {
+                error!("Failed to get validation index: {e}");
+                return self;
+            }
+        };
 
         let mut ticker = time::interval(SyncNode::MAINTENANCE_TICK);
         // If we fall behind, don't "catch up" by running maintenance repeatedly

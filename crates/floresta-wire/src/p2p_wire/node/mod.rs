@@ -452,7 +452,7 @@ where
                 startup_time: Instant::now(),
                 // The last 1k blocks account for 50% of the EMA weight, the last 2k for 75%, etc.
                 block_sync_avg: Ema::with_half_life_1000(),
-                last_filter: chain.get_block_hash(0).unwrap(),
+                last_filter: chain.get_block_hash(0)?,
                 block_filters,
                 inflight: HashMap::new(),
                 inflight_user_requests: HashMap::new(),

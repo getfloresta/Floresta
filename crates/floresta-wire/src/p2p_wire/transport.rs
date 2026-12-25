@@ -461,7 +461,8 @@ where
             }
             Self::V1(writer, network) => {
                 if let NetworkMessage::Unknown { payload, command } = message {
-                    let expected_cmd = CommandString::try_from_static("getuproof").unwrap();
+                    let expected_cmd = CommandString::try_from_static("getuproof")
+                        .expect("static string 'getuproof' is a valid command string");
                     assert_eq!(
                         command, expected_cmd,
                         "Only getuproof is supported as unknown message"

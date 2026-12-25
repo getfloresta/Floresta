@@ -574,7 +574,13 @@ where
     }
 
     pub async fn rebroadcast_mempool_transactions(&self) {
-        let unconfirmed = self.address_cache.find_unconfirmed().unwrap();
+        let unconfirmed = match self.address_cache.find_unconfirmed() {
+            Ok(unconfirmed) => unconfirmed,
+            Err(e) => {
+                error!("Could not find unconfirmed transactions: {e}");
+                return;
+            }
+        };
         for tx in unconfirmed {
             let txid = tx.compute_txid();
             if let Err(e) = self.node_interface.broadcast_transaction(tx.clone()).await {
@@ -704,12 +710,17 @@ where
                 return Ok(());
             };
 
-            let height = self
+            let Some(height) = self
                 .chain
                 .get_block_height(&block.block_hash())
-                .ok()
-                .flatten()
-                .unwrap();
+                .map_err(|e| super::error::Error::Blockchain(Box::new(e)))?
+            else {
+                error!(
+                    "Block {} returned by filter not found in chain",
+                    block.block_hash()
+                );
+                continue;
+            };
 
             self.handle_block(block, height)?;
         }
@@ -763,9 +774,14 @@ where
             self.address_cache.bump_height(height)?;
         }
 
-        if self.chain.get_height().unwrap() == height {
+        if self
+            .chain
+            .get_height()
+            .map_err(|e| super::error::Error::Blockchain(Box::new(e)))?
+            == height
+        {
             for client in &mut self.clients.values() {
-                try_and_log!(client.write(serde_json::to_string(&result).unwrap().as_bytes()));
+                try_and_log!(client.write(serde_json::to_string(&result)?.as_bytes()));
             }
         }
 
@@ -784,17 +800,15 @@ where
             Message::Message((client, msg)) => {
                 trace!("Message: {msg}");
                 if let Ok(req) = serde_json::from_str::<Request>(msg.as_str()) {
-                    let client = self.clients.get(&client);
-                    if client.is_none() {
+                    let Some(client) = self.clients.get(&client).cloned() else {
                         error!("Client sent a message but is not listed as client");
                         return Ok(());
-                    }
-                    let client = client.unwrap().to_owned();
+                    };
                     let id = req.id.to_owned();
                     let res = self.handle_client_request(client.clone(), req).await;
 
                     if let Ok(res) = res {
-                        client.write(serde_json::to_string(&res).unwrap().as_bytes())?;
+                        client.write(serde_json::to_string(&res)?.as_bytes())?;
                     } else {
                         let res = json!({
                             "jsonrpc": "2.0",
@@ -805,17 +819,15 @@ where
                             },
                             "id": id
                         });
-                        client.write(serde_json::to_string(&res).unwrap().as_bytes())?;
+                        client.write(serde_json::to_string(&res)?.as_bytes())?;
                     }
                 } else if let Ok(requests) = serde_json::from_str::<Vec<Request>>(&msg) {
                     let mut results = Vec::new();
                     for req in requests {
-                        let client = self.clients.get(&client);
-                        if client.is_none() {
+                        let Some(client) = self.clients.get(&client).cloned() else {
                             error!("Client sent a message but is not listed as client");
                             return Ok(());
-                        }
-                        let client = client.unwrap().to_owned();
+                        };
                         let id = req.id.to_owned();
                         let res = self.handle_client_request(client.clone(), req).await;
 
@@ -835,7 +847,7 @@ where
                         }
                     }
                     if let Some(client) = self.clients.get(&client) {
-                        client.write(serde_json::to_string(&results).unwrap().as_bytes())?;
+                        client.write(serde_json::to_string(&results)?.as_bytes())?;
                     }
                 } else {
                     let res = json!({
@@ -848,7 +860,7 @@ where
                         "id": null
                     });
                     if let Some(client) = self.clients.get(&client) {
-                        client.write(serde_json::to_string(&res).unwrap().as_bytes())?;
+                        client.write(serde_json::to_string(&res)?.as_bytes())?;
                     }
                 }
             }
@@ -880,7 +892,7 @@ where
                     "params": [hash, status_hash]
                 });
 
-                try_and_log!(client.write(serde_json::to_string(&notify).unwrap().as_bytes()));
+                try_and_log!(client.write(serde_json::to_string(&notify)?.as_bytes()));
             }
         }
 

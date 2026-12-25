@@ -25,6 +25,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::debug;
+use tracing::error;
 use tracing::info;
 
 use super::ConnectionKind;
@@ -115,7 +116,7 @@ where
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         // Defaults to failed, if the connection is successful, we'll update the state
@@ -297,7 +298,7 @@ where
             }
         });
 
-        // Use create_peer function instead of manually creating the peer
+        // Use create_peer function instead of manually creating the peers
         Peer::<WriteHalf>::create_peer(
             peer_id_count,
             peer_address,
@@ -393,9 +394,9 @@ where
                 addresses.len()
             );
 
-            node_sender
-                .send(NodeNotification::DnsSeedAddresses(addresses))
-                .unwrap();
+            if let Err(e) = node_sender.send(NodeNotification::DnsSeedAddresses(addresses)) {
+                error!("Failed to send DNS seed addresses to node: {e}");
+            }
         });
 
         Ok(())
@@ -593,7 +594,7 @@ where
                     AddressState::Tried(
                         SystemTime::now()
                             .duration_since(UNIX_EPOCH)
-                            .unwrap()
+                            .unwrap_or_default()
                             .as_secs(),
                     ),
                     ServiceFlags::NONE,

@@ -235,14 +235,29 @@ where
                     return Ok(false);
                 }
 
-                let acc = Stump::deserialize(&state[..(state.len() - 8)]).unwrap();
+                let invalid_data =
+                    |msg| WireError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg));
+                if state.len() < 8 {
+                    return Err(invalid_data("sync node state too short"));
+                }
+
+                let acc = Stump::deserialize(&state[..(state.len() - 8)]).map_err(|e| {
+                    WireError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid stump: {e}"),
+                    ))
+                })?;
                 let tip = u32::from_le_bytes(
                     state[(state.len() - 8)..(state.len() - 4)]
                         .try_into()
-                        .unwrap(),
+                        .map_err(|_| invalid_data("invalid tip bytes"))?,
                 );
 
-                let end = u32::from_le_bytes(state[(state.len() - 4)..].try_into().unwrap());
+                let end = u32::from_le_bytes(
+                    state[(state.len() - 4)..]
+                        .try_into()
+                        .map_err(|_| invalid_data("invalid end bytes"))?,
+                );
                 info!("Recovering backfill node from state tip={tip}, end={tip}");
 
                 (
@@ -258,12 +273,7 @@ where
                     .chain
                     .get_validation_index()
                     .expect("can get the validation index");
-                (
-                    self.chain
-                        .get_partial_chain(0, end, Stump::default())
-                        .unwrap(),
-                    end,
-                )
+                (self.chain.get_partial_chain(0, end, Stump::default())?, end)
             }
         };
 
@@ -274,8 +284,7 @@ where
             None,
             self.kill_signal.clone(),
             self.address_man.clone(),
-        )
-        .unwrap();
+        )?;
 
         let datadir = self.config.datadir.clone();
         let outer_chain = self.chain.clone();
@@ -287,14 +296,20 @@ where
                     panic!("We assumed a chain with invalid blocks, something went really wrong");
                 }
 
-                done_flag.send(()).unwrap();
+                let _ = done_flag.send(());
 
                 // we haven't finished the backfill yet, save the current state for the next run
                 if chain.is_in_ibd() {
                     let acc = chain.get_acc();
-                    let tip = chain.get_height().unwrap();
+                    let Ok(tip) = chain.get_height() else {
+                        error!("Failed to get partial chain height");
+                        return;
+                    };
                     let mut ser_acc = Vec::new();
-                    acc.serialize(&mut ser_acc).unwrap();
+                    if let Err(e) = acc.serialize(&mut ser_acc) {
+                        error!("Failed to serialize accumulator: {e}");
+                        return;
+                    }
                     ser_acc.extend_from_slice(&tip.to_le_bytes());
                     ser_acc.extend_from_slice(&end.to_le_bytes());
                     std::fs::write(datadir.join(".sync_node_state"), ser_acc)
@@ -387,18 +402,22 @@ where
 
         self.last_block_request = self.chain.get_validation_index().unwrap_or(0);
         if let Some(ref cfilters) = self.block_filters {
-            self.last_filter = self
+            if let Ok(hash) = self
                 .chain
                 .get_block_hash(cfilters.get_height().unwrap_or(1))
-                .unwrap();
+            {
+                self.last_filter = hash;
+            }
         }
 
         self.last_block_request = self.chain.get_validation_index().unwrap_or(0);
         if let Some(ref cfilters) = self.block_filters {
-            self.last_filter = self
+            if let Ok(hash) = self
                 .chain
                 .get_block_hash(cfilters.get_height().unwrap_or(1))
-                .unwrap();
+            {
+                self.last_filter = hash;
+            }
         }
 
         let mut ticker = time::interval(RunningNode::MAINTENANCE_TICK);
@@ -575,8 +594,8 @@ where
     }
 
     fn ask_missed_block(&mut self) -> Result<(), WireError> {
-        let tip = self.chain.get_height().unwrap();
-        let next = self.chain.get_validation_index().unwrap();
+        let tip = self.chain.get_height()?;
+        let next = self.chain.get_validation_index()?;
         if tip == next {
             return Ok(());
         }
@@ -633,13 +652,13 @@ where
         // this catches an edge-case where all our utreexo peers are gone, and the GetData
         // times-out. That yields an error, but doesn't ask the block again. Our last_block_request
         // will be pointing to a block that will never arrive, so we basically deadlock.
-        self.last_block_request = self.chain.get_validation_index().unwrap();
+        self.last_block_request = self.chain.get_validation_index()?;
         // update this or we'll get this warning every second after 15 minutes without a block,
         // until we get a new block.
         self.last_tip_update = Instant::now();
         self.create_connection(ConnectionKind::Extra)?;
         self.send_to_random_peer(
-            NodeRequest::GetHeaders(self.chain.get_block_locator().unwrap()),
+            NodeRequest::GetHeaders(self.chain.get_block_locator()?),
             ServiceFlags::NONE,
         )?;
         Ok(())
@@ -654,7 +673,7 @@ where
             return Ok(());
         }
 
-        let locator = self.chain.get_block_locator().unwrap();
+        let locator = self.chain.get_block_locator()?;
         self.send_to_peer(peer, NodeRequest::GetHeaders(locator))?;
 
         self.inflight

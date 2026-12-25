@@ -180,15 +180,18 @@ where
 
                 self.disconnect_and_ban(peer)?;
 
-                let peer = self.peers.get(&peer).unwrap();
-                self.common.address_man.update_set_state(
-                    peer.address.id,
-                    AddressState::Banned(ChainSelector::BAN_TIME),
-                );
+                if let Some(peer) = self.peers.get(&peer) {
+                    self.common.address_man.update_set_state(
+                        peer.address.id,
+                        AddressState::Banned(ChainSelector::BAN_TIME),
+                    );
+                }
             }
         }
 
-        let last = headers.last().unwrap().block_hash();
+        let Some(last) = headers.last().map(|h| h.block_hash()) else {
+            return Ok(());
+        };
         self.context
             .tip_cache
             .entry(peer)
@@ -324,7 +327,7 @@ where
                 height -= interval / 2;
             }
 
-            hash = self.chain.get_block_hash(height).unwrap();
+            hash = self.chain.get_block_hash(height)?;
         }
         info!("Fork point is around height={height} hash={hash}");
         // at the end, this variable should hold the last block where they agreed
@@ -603,7 +606,10 @@ where
         //we should have only one candidate left
         assert_eq!(candidate_accs.len(), 1);
 
-        Self::parse_acc(&candidate_accs.pop().unwrap().1)
+        let Some((_, acc)) = candidate_accs.pop() else {
+            return Err(WireError::PeerMisbehaving);
+        };
+        Self::parse_acc(&acc)
     }
 
     /// If we get an empty `headers` message, our next action depends on which state are
@@ -633,7 +639,7 @@ where
                 if let Some(assume_utreexo) = self.common.config.assume_utreexo.as_ref() {
                     self.context.state = ChainSelectorState::Done;
                     // already assumed the chain
-                    if self.chain.get_validation_index().unwrap() >= assume_utreexo.height {
+                    if self.chain.get_validation_index()? >= assume_utreexo.height {
                         return Ok(());
                     }
                     info!(
@@ -750,7 +756,7 @@ where
                 );
 
                 self.context.state = ChainSelectorState::Done;
-                self.chain.mark_chain_as_assumed(acc, tips[0]).unwrap();
+                self.chain.mark_chain_as_assumed(acc, tips[0])?;
                 self.chain.update_ibd(IBDState::ProofSync);
             }
             // if we have more than one tip, we need to check if our best chain has an invalid block
@@ -794,7 +800,7 @@ where
     /// we'll download that fork and compare with our own chain. We should always pick
     /// the most PoW one.
     fn poke_peers(&self) -> Result<(), WireError> {
-        let locator = self.chain.get_block_locator().unwrap();
+        let locator = self.chain.get_block_locator()?;
         for peer in self.common.peer_ids.iter() {
             let get_headers = NodeRequest::GetHeaders(locator.clone());
             self.send_to_peer(*peer, get_headers)?;
@@ -920,7 +926,9 @@ where
         height: u32,
     ) -> Result<FindAccResult, WireError> {
         for peer_id in self.common.peer_ids.iter() {
-            let peer = self.peers.get(peer_id).unwrap();
+            let Some(peer) = self.peers.get(peer_id) else {
+                continue;
+            };
             if peer.services.has(service_flags::UTREEXO_ARCHIVE.into()) {
                 self.send_to_peer(*peer_id, NodeRequest::GetUtreexoState((block, height)))?;
                 self.common.inflight.insert(
@@ -974,7 +982,9 @@ where
 
         if peer_accs.len() == 1 {
             warn!("Only one peers with the UTREEXO_FILTER service flag");
-            return Ok(FindAccResult::Found(peer_accs.pop().unwrap().1));
+            if let Some((_, acc)) = peer_accs.pop() {
+                return Ok(FindAccResult::Found(acc));
+            }
         }
 
         let mut accs = HashSet::new();
@@ -984,7 +994,9 @@ where
 
         // if all peers have the same state, we can assume it's the correct one
         if accs.len() == 1 {
-            return Ok(FindAccResult::Found(peer_accs.pop().unwrap().1));
+            if let Some((_, acc)) = peer_accs.pop() {
+                return Ok(FindAccResult::Found(acc));
+            }
         }
 
         // if we have different states, we need to keep looking until we find the
@@ -1038,7 +1050,7 @@ where
             PeerMessages::Ready(version) => {
                 self.handle_peer_ready(peer, version)?;
                 if matches!(self.context.state, ChainSelectorState::LookingForForks(_)) {
-                    let locator = self.chain.get_block_locator().unwrap();
+                    let locator = self.chain.get_block_locator()?;
                     self.send_to_peer(peer, NodeRequest::GetHeaders(locator))?;
                 }
             }

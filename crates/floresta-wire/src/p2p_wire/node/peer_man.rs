@@ -326,7 +326,7 @@ where
         if version.kind == ConnectionKind::Feeler {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs();
 
             self.address_man
@@ -348,7 +348,7 @@ where
 
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs();
 
             self.address_man
@@ -416,7 +416,7 @@ where
                         AddressState::Tried(
                             SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
-                                .unwrap()
+                                .unwrap_or_default()
                                 .as_secs(),
                         ),
                     );
@@ -583,8 +583,9 @@ where
 
                 match req {
                     Some(req) => {
-                        let final_req = self.inflight_user_requests.remove(&req).unwrap();
-                        let _ = final_req.2.send(NodeResponse::CFilterHeaders(cfheaders));
+                        if let Some(final_req) = self.inflight_user_requests.remove(&req) {
+                            let _ = final_req.2.send(NodeResponse::CFilterHeaders(cfheaders));
+                        }
                     }
 
                     None => {
@@ -609,7 +610,7 @@ where
 
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs();
 
             match p.state {
@@ -897,8 +898,9 @@ where
             }
 
             InflightRequests::UtreexoState(_) => {
+                let genesis = self.chain.get_block_hash(0)?;
                 let peer = self.send_to_fast_peer(
-                    NodeRequest::GetUtreexoState((self.chain.get_block_hash(0).unwrap(), 0)),
+                    NodeRequest::GetUtreexoState((genesis, 0)),
                     service_flags::UTREEXO.into(),
                 )?;
                 self.inflight

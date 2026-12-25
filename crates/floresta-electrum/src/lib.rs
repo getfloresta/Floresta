@@ -8,6 +8,7 @@
 )]
 #![allow(clippy::manual_is_multiple_of)]
 #![cfg_attr(not(test), deny(clippy::as_conversions))]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 use serde::Deserialize;
 use serde::Serialize;
