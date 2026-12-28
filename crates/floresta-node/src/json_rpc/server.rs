@@ -593,3 +593,92 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod get_block_tests {
+    use bitcoin::BlockHash;
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use floresta_rpc::rpc_types::GetBlockRes;
+
+    use super::*;
+    use crate::json_rpc::test_harness::FakeNode;
+    use crate::json_rpc::test_harness::RegtestChain;
+
+    /// Blocks mined on top of genesis.
+    const BLOCKS: u32 = 10;
+
+    /// The height of the block the tests ask for, below the tip.
+    const HEIGHT: u32 = 4;
+
+    #[tokio::test]
+    async fn returns_the_block_the_node_serves_as_hex() {
+        let regtest = RegtestChain::mine(BLOCKS);
+        let rpc = regtest.rpc_server(FakeNode::with_blocks(&regtest.blocks).start());
+        let block = regtest.block_at(HEIGHT);
+
+        let res = rpc.get_block(block.block_hash(), Some(0)).await;
+
+        assert!(
+            matches!(&res, Ok(GetBlockRes::Zero(hex)) if *hex == serialize_hex(block)),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn places_the_block_in_the_chain_at_verbosity_one() {
+        let regtest = RegtestChain::mine(BLOCKS);
+        let rpc = regtest.rpc_server(FakeNode::with_blocks(&regtest.blocks).start());
+        let block = regtest.block_at(HEIGHT);
+
+        let res = rpc.get_block(block.block_hash(), Some(1)).await;
+
+        let Ok(GetBlockRes::One(res)) = res else {
+            panic!("{res:?}");
+        };
+        let hash_at = |height| Some(regtest.block_at(height).block_hash().to_string());
+        assert_eq!(res.hash, block.block_hash().to_string());
+        assert_eq!(res.height, i64::from(HEIGHT));
+        assert_eq!(res.confirmations, i64::from(BLOCKS - HEIGHT + 1));
+        assert_eq!(res.previous_block_hash, hash_at(HEIGHT - 1));
+        assert_eq!(res.next_block_hash, hash_at(HEIGHT + 1));
+        assert_eq!(res.tx, [block.txdata[0].compute_txid().to_string()]);
+    }
+
+    #[tokio::test]
+    async fn serves_genesis_without_asking_the_node() {
+        let regtest = RegtestChain::mine(BLOCKS);
+        let rpc = regtest.rpc_server(FakeNode::gone());
+        let genesis = genesis_block(Network::Regtest);
+
+        let res = rpc.get_block(genesis.block_hash(), Some(0)).await;
+
+        assert!(
+            matches!(&res, Ok(GetBlockRes::Zero(hex)) if *hex == serialize_hex(&genesis)),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_an_unknown_hash_without_asking_the_node() {
+        let regtest = RegtestChain::mine(BLOCKS);
+        let rpc = regtest.rpc_server(FakeNode::gone());
+        let unknown = BlockHash::from_byte_array([1; 32]);
+
+        let res = rpc.get_block(unknown, Some(0)).await;
+
+        assert!(matches!(res, Err(JsonRpcError::BlockNotFound)), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_known_block_the_node_does_not_have() {
+        let regtest = RegtestChain::mine(BLOCKS);
+        let rpc = regtest.rpc_server(FakeNode::without_blocks().start());
+        let hash = regtest.block_at(HEIGHT).block_hash();
+
+        let res = rpc.get_block(hash, Some(0)).await;
+
+        assert!(matches!(res, Err(JsonRpcError::BlockNotFound)), "{res:?}");
+    }
+}
