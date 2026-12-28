@@ -14,6 +14,6 @@ By default, `floresta-cli` logs in with the cookie file `florestad` writes at st
 
 To use a password instead, pass `--rpc-user` and `--rpc-password`.
 
-See [auth.md](../../doc/rpc/auth.md) for all auth modes.
+See [rpc-auth.md](../../doc/rpc-auth.md) for all auth modes.
 
 We also have `man pages` that can be generated using the instructions outlined [here](../../doc/rpc_man/README.md).

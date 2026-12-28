@@ -3,7 +3,7 @@ xpubs = []
 descriptors = []
 addresses = []
 
-# JSON-RPC authentication. See doc/rpc/auth.md for details.
+# JSON-RPC authentication. See doc/rpc-auth.md for details.
 # [rpc]
 # user = "alice"
 # password = "hunter2"

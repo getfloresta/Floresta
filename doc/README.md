@@ -9,6 +9,7 @@ You can check the files below for guidance.
 - [Building Unix](build-unix.md)
 - [Running](run.md)
 - [Configuring a Proxy](proxy.md)
+- [RPC Authentication](rpc-auth.md)
 - [Testing](running-tests.md)
 - [Fuzzing](fuzzing.md)
 - [Benchmarking](benchmarking.md)
