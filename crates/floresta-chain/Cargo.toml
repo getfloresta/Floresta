@@ -46,6 +46,7 @@ bitcoin = { workspace = true, features = ["serde", "std"] }
 floresta-common = { version = "=1.0.0", features = ["std"] }
 rustreexo = { version = "=0.7.0", features = ["std"] }
 criterion = { version = "=0.7.0" }
+proptest = { version = "=1.11.0", default-features = false, features = ["std"] }
 hex = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
@@ -58,6 +59,7 @@ default = ["std"]
 std = ["bitcoin/std", "floresta-common/std", "rustreexo/std"]
 bitcoinkernel = ["std", "dep:bitcoinkernel"]
 metrics = ["std", "dep:floresta-metrics"]
+proptests = []
 test-utils = ["dep:serde"]
 flat-chainstore = ["std", "dep:memmap2", "dep:lru", "dep:twox-hash"]
 

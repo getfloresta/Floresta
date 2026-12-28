@@ -711,6 +711,7 @@ where
             | BlockValidationErrors::TooManySigops
             | BlockValidationErrors::NotEnoughPow
             | BlockValidationErrors::BadDiffBits
+            | BlockValidationErrors::TimeTooOld
             | BlockValidationErrors::BadVersion
             | BlockValidationErrors::TooManyCoins
             | BlockValidationErrors::NotEnoughMoney

@@ -37,6 +37,9 @@ pub enum BlockchainBuilderError {
     /// Indicates that the chainstore is missing.
     MissingChainstore,
 
+    /// A clock is required when the `std` feature is disabled.
+    MissingClock,
+
     /// Indicates that the chain parameters are missing.
     MissingChainParams,
 
@@ -52,6 +55,7 @@ impl Display for BlockchainBuilderError {
         match self {
             Self::MissingChainstore => write!(f, "Missing chainstore"),
             Self::MissingChainParams => write!(f, "Missing chain parameters"),
+            Self::MissingClock => write!(f, "Missing Unix clock"),
             Self::IncompleteTip => write!(f, "Incomplete tip"),
             Self::Database(e) => write!(f, "Database error: {e}"),
         }
@@ -84,6 +88,9 @@ pub struct ChainStateBuilder<PersistedState: ChainStore> {
 
     /// The first block header.
     tip_header: Option<BlockHeader>,
+
+    /// Caller-provided Unix clock.
+    clock: Option<fn() -> u32>,
 }
 
 impl<T: ChainStore> ChainStateBuilder<T> {
@@ -97,12 +104,15 @@ impl<T: ChainStore> ChainStateBuilder<T> {
             assume_valid: None,
             tip: None,
             tip_header: None,
+            clock: None,
         }
     }
 
     /// Builds the chain state. Returns error if the `chainstore` or `chain_params` are missing, or
-    /// if only one of `tip_header` and `tip` is set (either set both or none).
+    /// if only one of `tip_header` and `tip` is set (either set both or none). Without `std`,
+    /// a clock must also be provided with [`Self::with_clock`].
     pub fn build(mut self) -> Result<ChainState<T>, BlockchainBuilderError> {
+        self.clock()?;
         let chainstore = self
             .chainstore
             .as_mut()
@@ -122,6 +132,26 @@ impl<T: ChainStore> ChainStateBuilder<T> {
         }
 
         ChainState::try_from(self)
+    }
+
+    /// Sets the Unix clock used for header validation.
+    ///
+    /// The callback returns Unix seconds, clamped to `u32::MAX` if necessary. With `std`,
+    /// the system clock is the default; without it, a clock must be provided.
+    pub fn with_clock(mut self, clock: fn() -> u32) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    pub(super) fn clock(&self) -> Result<fn() -> u32, BlockchainBuilderError> {
+        #[cfg(feature = "std")]
+        {
+            Ok(self.clock.unwrap_or(super::chain_state::current_unix_time))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.clock.ok_or(BlockchainBuilderError::MissingClock)
+        }
     }
 
     /// Set the chainstore backend, implementing [ChainStore]. **Always required**.

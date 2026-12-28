@@ -664,6 +664,7 @@ where
             | BlockValidationErrors::TooManySigops
             | BlockValidationErrors::NotEnoughPow
             | BlockValidationErrors::BadDiffBits
+            | BlockValidationErrors::TimeTooOld
             | BlockValidationErrors::BadVersion
             | BlockValidationErrors::TooManyCoins
             | BlockValidationErrors::NotEnoughMoney
@@ -841,6 +842,7 @@ mod tests {
             BlockValidationErrors::TooManySigops,
             BlockValidationErrors::NotEnoughPow,
             BlockValidationErrors::BadDiffBits,
+            BlockValidationErrors::TimeTooOld,
             BlockValidationErrors::TooManyCoins,
             BlockValidationErrors::NotEnoughMoney,
             BlockValidationErrors::FirstTxIsNotCoinbase,
@@ -914,6 +916,7 @@ mod tests {
             | TooManySigops
             | NotEnoughPow
             | BadDiffBits
+            | TimeTooOld
             | TooManyCoins
             | NotEnoughMoney
             | FirstTxIsNotCoinbase
