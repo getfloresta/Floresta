@@ -121,10 +121,9 @@ async fn handle_json_rpc_request(
             let vout = get_at(&params, 1, "vout")?;
             let script: String = get_at(&params, 2, "script")?;
             let script = ScriptBuf::from_hex(&script).map_err(|_| JsonRpcError::InvalidScript)?;
-            let height = get_optional(&params, 3, "height")?;
+            let height = get_optional(&params, 3, "height_hint")?;
 
             state
-                .clone()
                 .find_tx_out(txid, vout, script, height)
                 .await
                 .map(|v| serde_json::to_value(v).expect(SERIALIZATION_EXPECT_MSG))
@@ -591,5 +590,164 @@ mod tests {
 
             assert_eq!(asm, *expected_asm);
         }
+    }
+}
+
+#[cfg(test)]
+mod find_tx_out_tests {
+    use bitcoin::WPubkeyHash;
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::hashes::Hash;
+
+    use super::*;
+    use crate::json_rpc::test_harness::FakeNode;
+    use crate::json_rpc::test_harness::RegtestChain;
+    use crate::json_rpc::test_harness::coinbase_only_block;
+    use crate::json_rpc::test_harness::rpc_server;
+    use crate::json_rpc::test_harness::test_datadir;
+
+    /// Blocks mined on top of genesis.
+    const BLOCKS: u32 = 20;
+
+    /// The height of the block whose coinbase output the tests look for.
+    const TARGET_HEIGHT: u32 = 10;
+
+    /// The script every coinbase of the chain pays to.
+    fn paid_script() -> ScriptBuf {
+        ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([7; 20]))
+    }
+
+    fn target_txid(regtest: &RegtestChain) -> Txid {
+        regtest.block_at(TARGET_HEIGHT).txdata[0].compute_txid()
+    }
+
+    fn find_tx_out_request(txid: Txid, height_hint: u32) -> RpcRequest {
+        RpcRequest {
+            jsonrpc: Some("2.0".into()),
+            method: "findtxout".into(),
+            params: Some(json!([txid, 0, paid_script().to_hex_string(), height_hint])),
+            id: json!(1),
+        }
+    }
+
+    /// The same request as [`find_tx_out_request`], with named parameters.
+    fn named_find_tx_out_request(txid: Txid, height_hint: u32) -> RpcRequest {
+        RpcRequest {
+            params: Some(json!({
+                "txid": txid,
+                "vout": 0,
+                "script": paid_script().to_hex_string(),
+                "height_hint": height_hint,
+            })),
+            ..find_tx_out_request(txid, height_hint)
+        }
+    }
+
+    #[tokio::test]
+    async fn finds_the_output_from_the_hinted_height_and_caches_it() {
+        let dir = test_datadir("findtxout-found");
+        let regtest = RegtestChain::mine(&dir, BLOCKS, &paid_script());
+        let rpc = rpc_server(
+            &dir,
+            &regtest,
+            FakeNode::with_blocks(&regtest.blocks).start(),
+        );
+        let txid = target_txid(&regtest);
+
+        let found = handle_json_rpc_request(find_tx_out_request(txid, TARGET_HEIGHT), rpc.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(found["value"], json!(50.0));
+        assert_eq!(found["coinbase"], json!(true));
+        assert_eq!(found["confirmations"], json!(BLOCKS - TARGET_HEIGHT + 1));
+        assert_eq!(found["bestblock"], json!(regtest.tip().block_hash()));
+        assert_eq!(
+            found["scriptPubKey"]["hex"],
+            json!(paid_script().to_hex_string())
+        );
+
+        let cached = rpc.get_tx_out(txid, 0, None).await.unwrap();
+        assert_eq!(serde_json::to_value(cached).unwrap(), found);
+    }
+
+    #[tokio::test]
+    async fn does_not_scan_below_the_hinted_height() {
+        let dir = test_datadir("findtxout-below-hint");
+        let regtest = RegtestChain::mine(&dir, BLOCKS, &paid_script());
+        let rpc = rpc_server(
+            &dir,
+            &regtest,
+            FakeNode::with_blocks(&regtest.blocks).start(),
+        );
+
+        let txid = target_txid(&regtest);
+
+        let positional =
+            handle_json_rpc_request(find_tx_out_request(txid, TARGET_HEIGHT + 1), rpc.clone())
+                .await
+                .unwrap();
+        // A hint the server didn't read would scan from genesis and find it.
+        let named =
+            handle_json_rpc_request(named_find_tx_out_request(txid, TARGET_HEIGHT + 1), rpc)
+                .await
+                .unwrap();
+
+        assert_eq!(positional, Value::Null);
+        assert_eq!(named, positional);
+    }
+
+    #[tokio::test]
+    async fn fails_when_the_node_lacks_a_block_the_filters_matched() {
+        let dir = test_datadir("findtxout-missing-block");
+        let regtest = RegtestChain::mine(&dir, BLOCKS, &paid_script());
+        let rpc = rpc_server(&dir, &regtest, FakeNode::without_blocks().start());
+
+        let err = rpc
+            .find_tx_out(target_txid(&regtest), 0, paid_script(), Some(TARGET_HEIGHT))
+            .await
+            .unwrap_err();
+
+        let JsonRpcError::Node(msg) = err else {
+            panic!("expected a node error, got {err:?}");
+        };
+        let matched = regtest.block_at(TARGET_HEIGHT).block_hash();
+        assert!(msg.contains(&matched.to_string()), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn fails_when_the_node_does_not_answer() {
+        let dir = test_datadir("findtxout-gone-node");
+        let regtest = RegtestChain::mine(&dir, BLOCKS, &paid_script());
+        let rpc = rpc_server(&dir, &regtest, FakeNode::gone());
+
+        let err = rpc
+            .find_tx_out(target_txid(&regtest), 0, paid_script(), Some(TARGET_HEIGHT))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, JsonRpcError::Node(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn fails_when_the_served_block_is_not_on_our_chain() {
+        let dir = test_datadir("findtxout-foreign-block");
+        let regtest = RegtestChain::mine(&dir, BLOCKS, &paid_script());
+        // A fork of our block 1, paying someone else.
+        let someone_else = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([8; 20]));
+        let fork = coinbase_only_block(&genesis_block(Network::Regtest).header, 1, &someone_else);
+        let matched = regtest.block_at(TARGET_HEIGHT).block_hash();
+        let rpc = rpc_server(
+            &dir,
+            &regtest,
+            FakeNode::serving_instead(matched, fork).start(),
+        );
+
+        let err = rpc
+            .find_tx_out(target_txid(&regtest), 0, paid_script(), Some(TARGET_HEIGHT))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, JsonRpcError::BlockNotFound), "{err:?}");
     }
 }
