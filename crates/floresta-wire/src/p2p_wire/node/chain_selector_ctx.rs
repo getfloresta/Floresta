@@ -661,7 +661,8 @@ where
                 // TODO: Check for a nonempty archive peer list to avoid panicking after disconnection.
                 let has_peers = self
                     .peer_by_service
-                    .contains_key(&service_flags::UTREEXO_ARCHIVE.into());
+                    .get(&service_flags::UTREEXO_ARCHIVE.into())
+                    .is_some_and(|peers| !peers.is_empty());
 
                 if self.config.pow_fraud_proofs && has_peers {
                     self.check_tips().await?;
@@ -862,9 +863,20 @@ where
             return Ok(LoopControl::Break);
         }
 
+        periodic_job!(
+            self.last_peer_stats_dump => self.save_peer_selection_stats(),
+            ChainSelector::PEER_SELECTION_STATS_INTERVAL,
+        );
+
+        // Free expired reservations before calculating outbound capacity.
+        try_and_log!(self.check_for_timeout());
+
         // Checks if we need to open a new connection
         periodic_job!(
-            self.last_connection => self.maybe_open_connection(ServiceFlags::NONE),
+            self.last_connection => self.maybe_open_connection(
+                ServiceFlags::NONE,
+                ChainSelector::NEW_CONNECTIONS_BATCH_SIZE,
+            ),
             ChainSelector::TRY_NEW_CONNECTION,
             no_log,
         );
@@ -909,8 +921,6 @@ where
             return Ok(LoopControl::Break);
         }
 
-        try_and_log!(self.check_for_timeout());
-
         Ok(LoopControl::Continue)
     }
 
@@ -945,6 +955,15 @@ where
                 match message {
                     NodeNotification::DnsSeedAddresses(addresses) => {
                         self.address_man.push_addresses(&addresses);
+                    }
+                    NodeNotification::ConnectionFailed {
+                        peer,
+                        address_id,
+                        kind,
+                        failure,
+                        error,
+                    } => {
+                        self.handle_connection_failed(peer, address_id, kind, failure, &error);
                     }
 
                     NodeNotification::FromPeer(peer, message, _) => {
@@ -1012,6 +1031,16 @@ where
 
             msg @ NodeNotification::FromWorker { .. } => {
                 error!("Received a notification from the worker thread {msg:?}");
+            }
+
+            NodeNotification::ConnectionFailed {
+                peer,
+                address_id,
+                kind,
+                failure,
+                error,
+            } => {
+                self.handle_connection_failed(peer, address_id, kind, failure, &error);
             }
         }
         Ok(())

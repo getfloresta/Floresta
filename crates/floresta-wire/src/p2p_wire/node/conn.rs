@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use core::net::SocketAddr;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -37,6 +38,7 @@ use super::UtreexoNode;
 use crate::TransportProtocol;
 use crate::address_man::AddressMan;
 use crate::address_man::AddressState;
+use crate::address_man::ConnectionFailureKind;
 use crate::address_man::LocalAddress;
 use crate::bitcoin_socket_addr::BitcoinSocketAddr;
 use crate::node_context::NodeContext;
@@ -113,22 +115,16 @@ where
 
         debug!("Attempting connection with address={peer_address:?} kind={conn_kind:?}",);
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        // Defaults to failed, if the connection is successful, we'll update the state
-        self.address_man
-            .update_set_state(peer_id, AddressState::Failed(now));
-
         // Don't connect to the same peer twice
-        if self
-            .common
-            .peers
-            .values()
-            .any(|p| p.address == peer_address)
-        {
+        if self.common.peers.values().any(|peer| {
+            peer.address.as_bitcoin_socket_addr() == peer_address.as_bitcoin_socket_addr()
+        }) {
+            if !self.has_fixed_peers() {
+                // Repair stale address-manager state as well as rejecting this attempt, otherwise
+                // the same active endpoint would remain eligible on every subsequent draw.
+                self.address_man
+                    .update_set_state(peer_id, AddressState::Connected);
+            }
             return Err(WireError::PeerAlreadyExists(peer_address));
         }
 
@@ -137,23 +133,63 @@ where
         let allow_v1_fallback =
             matches!(conn_kind, ConnectionKind::Manual) || self.config.allow_v1_fallback;
 
-        // Open a connection to the peer.
-        self.open_connection(conn_kind, peer_address, allow_v1_fallback)?;
-
-        Ok(())
+        // Open a connection to the peer. Release the address-manager reservation if setup fails
+        // before the peer actor can report a connection result.
+        let result = self.open_connection(conn_kind, peer_address, allow_v1_fallback);
+        if result.is_err() && !self.has_fixed_peers() {
+            self.address_man.cancel_connection_attempt(peer_id);
+        }
+        result
     }
 
     pub(crate) fn open_feeler_connection(&mut self) -> Result<(), WireError> {
-        // No feeler if `--connect` is set
-        if self.has_fixed_peers() {
+        // A single feeler is enough to test a fresh address. Do not stack another one while the
+        // previous feeler is connecting, waiting for addresses, or shutting down.
+        if self.has_fixed_peers()
+            || self
+                .peers
+                .values()
+                .any(|peer| peer.kind == ConnectionKind::Feeler)
+        {
             return Ok(());
         }
 
-        for _ in 0..T::NEW_CONNECTIONS_BATCH_SIZE {
-            self.create_connection(ConnectionKind::Feeler)?;
-        }
+        self.create_connection(ConnectionKind::Feeler)
+    }
 
-        Ok(())
+    fn connection_failure_kind(error: &WireError) -> ConnectionFailureKind {
+        match error {
+            WireError::Io(_) => ConnectionFailureKind::Io,
+            WireError::Transport(_) => ConnectionFailureKind::Transport,
+            _ => ConnectionFailureKind::Other,
+        }
+    }
+
+    fn spawn_connection_task<F>(
+        future: F,
+        node_tx: UnboundedSender<NodeNotification>,
+        peer: u32,
+        address_id: usize,
+        kind: ConnectionKind,
+    ) where
+        F: Future<Output = Result<(), WireError>> + Send + 'static,
+    {
+        spawn(async move {
+            let (failure, error) =
+                match timeout(Duration::from_secs(T::CONNECTION_TIMEOUT), future).await {
+                    Ok(Ok(())) => return,
+                    Ok(Err(error)) => (Self::connection_failure_kind(&error), error.to_string()),
+                    Err(error) => (ConnectionFailureKind::Timeout, error.to_string()),
+                };
+
+            let _ = node_tx.send(NodeNotification::ConnectionFailed {
+                peer,
+                address_id,
+                kind,
+                failure,
+                error,
+            });
+        });
     }
 
     /// Creates a new outgoing connection with `address`.
@@ -175,58 +211,53 @@ where
         allow_v1_fallback: bool,
     ) -> Result<(), WireError> {
         let (requests_tx, requests_rx) = unbounded_channel();
-        let peer_count = self.peer_id_count;
+        let peer = self.peer_id_count;
+        let address_id = peer_address.id;
+        let node_tx = self.node_tx.clone();
+        let best_block = self
+            .chain
+            .get_best_block()
+            .expect("infallible in ChainState")
+            .0;
 
         // Record the connection start time before spawning the peer task.
         // Otherwise, a fast handshake could appear to finish before the connection started.
-        self.inflight.insert(
-            InflightRequests::Connect(peer_count),
-            (peer_count, Instant::now()),
-        );
+        self.inflight
+            .insert(InflightRequests::Connect(peer), (peer, Instant::now()));
 
-        if let Some(ref proxy) = self.socks5 {
-            spawn(timeout(
-                Duration::from_secs(10),
-                Self::open_proxy_connection(
-                    proxy.address,
-                    kind,
-                    self.mempool.clone(),
-                    self.network,
-                    self.node_tx.clone(),
-                    peer_address.clone(),
-                    requests_rx,
-                    self.peer_id_count,
-                    self.config.user_agent.clone(),
-                    self.chain
-                        .get_best_block()
-                        .expect("infallible in ChainState")
-                        .0,
-                    allow_v1_fallback,
-                ),
-            ));
+        if let Some(proxy) = &self.socks5 {
+            let future = Self::open_proxy_connection(
+                proxy.address,
+                kind,
+                self.mempool.clone(),
+                self.network,
+                self.node_tx.clone(),
+                peer_address.clone(),
+                requests_rx,
+                peer,
+                self.config.user_agent.clone(),
+                best_block,
+                allow_v1_fallback,
+            );
+            Self::spawn_connection_task(future, node_tx, peer, address_id, kind);
         } else {
-            spawn(timeout(
-                Duration::from_secs(10),
-                Self::open_non_proxy_connection(
-                    kind,
-                    peer_address.clone(),
-                    requests_rx,
-                    self.peer_id_count,
-                    self.mempool.clone(),
-                    self.network,
-                    self.node_tx.clone(),
-                    self.config.user_agent.clone(),
-                    self.chain
-                        .get_best_block()
-                        .expect("infallible in ChainState")
-                        .0,
-                    allow_v1_fallback,
-                ),
-            ));
+            let future = Self::open_non_proxy_connection(
+                kind,
+                peer_address.clone(),
+                requests_rx,
+                peer,
+                self.mempool.clone(),
+                self.network,
+                self.node_tx.clone(),
+                self.config.user_agent.clone(),
+                best_block,
+                allow_v1_fallback,
+            );
+            Self::spawn_connection_task(future, node_tx, peer, address_id, kind);
         }
 
         self.peers.insert(
-            peer_count,
+            peer,
             LocalPeerView {
                 message_times: Ema::with_half_life_50(),
                 address: peer_address,
@@ -482,13 +513,37 @@ where
 
     // === MAINTENANCE ===
 
+    fn occupied_long_lived_slots(&self) -> usize {
+        self.peers
+            .values()
+            .filter(|peer| peer.kind.is_long_lived() && peer.state != PeerStatus::Banned)
+            .count()
+    }
+    pub(crate) fn pending_regular_connections(&self, service: ServiceFlags) -> usize {
+        self.peers
+            .values()
+            .filter(|peer| {
+                peer.state == PeerStatus::Awaiting
+                    && matches!(
+                        peer.kind,
+                        ConnectionKind::OutboundFullRelay(required)
+                            | ConnectionKind::BlockRelayOnly(required) if required.has(service)
+                    )
+            })
+            .count()
+    }
+
     pub(crate) fn maybe_open_connection(
         &mut self,
         required_service: ServiceFlags,
+        max_new_connections: usize,
     ) -> Result<(), WireError> {
-        // try to connect with manually added peers
+        // Try to connect with manually added peers. Awaiting regular connections reserve an
+        // outbound slot just like ready peers, preventing overlapping maintenance batches.
         self.maybe_open_connection_with_added_peers()?;
-        if self.connected_peers() >= T::MAX_OUTGOING_PEERS {
+        let available_slots =
+            T::MAX_OUTGOING_PEERS.saturating_sub(self.occupied_long_lived_slots());
+        if available_slots == 0 {
             return Ok(());
         }
 
@@ -511,8 +566,12 @@ where
         self.maybe_ask_dns_seed_for_addresses();
         self.maybe_use_hardcoded_addresses();
 
-        for _ in 0..T::NEW_CONNECTIONS_BATCH_SIZE {
-            // Ignore the error so we don't break out of the loop
+        let attempts = available_slots
+            .min(T::NEW_CONNECTIONS_BATCH_SIZE)
+            .min(max_new_connections);
+        for _ in 0..attempts {
+            // Keep filling other slots when one service bucket temporarily has no eligible
+            // address. The selector records that condition for diagnostics.
             let _ = self.create_connection(connection_kind);
         }
 

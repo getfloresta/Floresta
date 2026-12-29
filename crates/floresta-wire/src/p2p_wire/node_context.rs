@@ -28,6 +28,8 @@
 
 use std::time::Duration;
 
+use bitcoin::p2p::ServiceFlags;
+
 /// This trait mainly defines a bunch of constants that we need for the node, but we may tweak
 /// those values for each one. It's also an organized way of defining those constants anyway.
 pub trait NodeContext {
@@ -43,6 +45,9 @@ pub trait NodeContext {
     /// Save our database of peers every PEER_DB_DUMP_INTERVAL seconds
     const PEER_DB_DUMP_INTERVAL: u64 = 30; // 30 seconds
 
+    /// Persist a peer-selection analysis snapshot every five minutes.
+    const PEER_SELECTION_STATS_INTERVAL: u64 = 5 * 60;
+
     /// Attempt to open a new connection (if needed) every TRY_NEW_CONNECTION seconds
     const TRY_NEW_CONNECTION: u64 = 10; // 10 seconds
 
@@ -55,8 +60,8 @@ pub trait NodeContext {
     /// Max number of simultaneous inflight requests we allow
     const MAX_INFLIGHT_REQUESTS: usize = 1_000;
 
-    /// Interval at which we open new feeler connections
-    const FEELER_INTERVAL: u64 = 30; // 30 seconds
+    /// Interval at which we open one new feeler connection.
+    const FEELER_INTERVAL: u64 = 2 * 60;
 
     /// Interval at which we rearrange our addresses
     const ADDRESS_REARRANGE_INTERVAL: u64 = 60 * 60; // 1 hour
@@ -85,6 +90,11 @@ pub trait NodeContext {
 
     /// How many connections we try at once
     const NEW_CONNECTIONS_BATCH_SIZE: usize = 4;
+
+    /// Utreexo capability required for proof requests in this node phase.
+    fn utreexo_service(&self) -> ServiceFlags {
+        floresta_common::service_flags::UTREEXO.into()
+    }
 }
 
 pub(crate) type PeerId = u32;
