@@ -257,6 +257,14 @@ async fn handle_json_rpc_request(
                 .await
                 .map(|v| serde_json::to_value(v).expect(SERIALIZATION_EXPECT_MSG))
         }
+        RpcMethods::GetAddedNodeInfo => {
+            let node = get_optional(&params, 0, "node")?;
+
+            state
+                .get_added_node_info(node)
+                .await
+                .map(|v| serde_json::to_value(v).expect(SERIALIZATION_EXPECT_MSG))
+        }
         RpcMethods::GetAddrManInfo => state
             .get_addrman_info()
             .await

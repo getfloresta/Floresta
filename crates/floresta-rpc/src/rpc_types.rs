@@ -6,9 +6,12 @@ use core::fmt::Display;
 use core::fmt::Formatter;
 use std::path::PathBuf;
 
+pub use RpcTypes::AddedNode;
+pub use RpcTypes::AddedNodeAddress;
 pub use RpcTypes::AddrManInfoNetwork;
 pub use RpcTypes::CoinbaseTransaction;
 pub use RpcTypes::DeploymentInfo;
+pub use RpcTypes::GetAddedNodeInfo;
 pub use RpcTypes::GetAddrManInfo;
 pub use RpcTypes::GetBlockHeaderVerbose;
 pub use RpcTypes::GetBlockVerboseOne;

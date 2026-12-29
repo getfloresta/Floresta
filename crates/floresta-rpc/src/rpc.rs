@@ -188,6 +188,12 @@ impl<T: JsonRPCClient> NetworkRpc for T {
         self.call(&RpcMethods::GetNetworkInfo, &[])
     }
 
+    fn get_added_node_info(&self, node: Option<String>) -> Result<GetAddedNodeInfo> {
+        let params = rpc_params([node.into()]);
+
+        self.call(&RpcMethods::GetAddedNodeInfo, &params)
+    }
+
     fn get_addrman_info(&self) -> Result<GetAddrManInfo> {
         self.call(&RpcMethods::GetAddrManInfo, &[])
     }

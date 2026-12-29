@@ -99,6 +99,9 @@ pub trait NetworkMethods {
     /// Implementation-specific information about a connected peer.
     type PeerInfo;
 
+    /// Implementation-specific information about a manually added node.
+    type AddedNodeInfo;
+
     /// Implementation-specific address manager connection statistics.
     type ConnectionStats;
 
@@ -143,6 +146,12 @@ pub trait NetworkMethods {
     /// This function will return a list of [`Self::PeerInfo`] values, each of which contains
     /// information about a single peer.
     fn get_peer_info(&self) -> impl Future<Output = Result<Vec<Self::PeerInfo>, NodeError>> + Send;
+
+    /// Information about all manually added nodes, possibly filtered by a given one.
+    fn get_added_node_info(
+        &self,
+        node: Option<Self::Address>,
+    ) -> impl Future<Output = Result<Vec<Self::AddedNodeInfo>, NodeError>> + Send;
 
     /// Returns the number of peers currently connected to the node.
     fn get_connection_count(&self) -> impl Future<Output = Result<usize, NodeError>> + Send;

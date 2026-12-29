@@ -36,6 +36,8 @@ use crate::block_proof::Bitmap;
 use crate::node::running_ctx::RunningNode;
 use crate::node_context::NodeContext;
 use crate::node_context::PeerId;
+use crate::node_handle::AddedNodeAddress;
+use crate::node_handle::AddedNodeInfo;
 use crate::node_handle::NodeResponse;
 use crate::node_handle::PeerInfo;
 use crate::node_handle::UserRequest;
@@ -1055,6 +1057,45 @@ where
         })
     }
 
+    pub(crate) fn handle_get_added_node_info(
+        &self,
+        node: Option<BitcoinSocketAddr>,
+    ) -> Vec<AddedNodeInfo> {
+        self.added_peers
+            .iter()
+            .filter_map(|added| {
+                // If a node filter is specified, skip entries that don't match
+                if let Some(filter) = &node {
+                    if added.address != *filter {
+                        return None;
+                    }
+                }
+
+                let connected = self.peers.values().any(|peer| {
+                    let peer_address = peer.address.as_bitcoin_socket_addr();
+                    let is_ready = peer.state == PeerStatus::Ready;
+
+                    *peer_address == added.address && is_ready
+                });
+
+                let addresses = if connected {
+                    vec![AddedNodeAddress {
+                        address: added.address.clone(),
+                        connected: "outbound".to_string(),
+                    }]
+                } else {
+                    vec![]
+                };
+
+                Some(AddedNodeInfo {
+                    addednode: added.address.clone(),
+                    connected,
+                    addresses,
+                })
+            })
+            .collect()
+    }
+
     // === ADDNODE ===
 
     /// Handles addnode-RPC `Add` requests, adding a new peer to the `added_peers` list. This means
@@ -1160,5 +1201,158 @@ where
         // Return true if exists or false if anything fails during connection
         // We allow V1 fallback iff the `v2` flag is not set
         self.open_connection(kind, local_address, !v2_transport)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use bitcoin::Network;
+    use bitcoin::p2p::ServiceFlags;
+    use floresta_chain::ChainState;
+    use floresta_chain::FlatChainStore;
+    use floresta_common::Ema;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::AddedPeerInfo;
+    use crate::bitcoin_socket_addr::BitcoinSocketAddr;
+    use crate::node::ConnectionKind;
+    use crate::node::LocalPeerView;
+    use crate::node::NodeRequest;
+    use crate::node::PeerStatus;
+    use crate::node::UtreexoNode;
+    use crate::node::running_ctx::RunningNode;
+    use crate::node_handle::AddedNodeInfo;
+    use crate::p2p_wire::tests::utils::SetupNodeArgs;
+    use crate::p2p_wire::tests::utils::setup_node;
+    use crate::p2p_wire::transport::TransportProtocol;
+
+    type TestNode = UtreexoNode<Arc<ChainState<FlatChainStore>>, RunningNode>;
+
+    const READY_ADDED: &str = "192.0.2.1:8333";
+    const AWAITING_ADDED: &str = "192.0.2.2:8333";
+    const ABSENT_ADDED: &str = "192.0.2.3:8333";
+    const READY_NOT_ADDED: &str = "192.0.2.4:8333";
+
+    fn address(address: &str) -> BitcoinSocketAddr {
+        address.parse().unwrap()
+    }
+
+    fn empty_node() -> TestNode {
+        let args = SetupNodeArgs::new(
+            Vec::new(),
+            false,
+            Network::Regtest,
+            format!("./tmp-db/{}.added_nodes", rand::random::<u32>()),
+            0,
+        );
+
+        setup_node(args)
+    }
+
+    fn add_node(node: &mut TestNode, address: &str) {
+        node.added_peers.push(AddedPeerInfo {
+            address: self::address(address),
+            v1_fallback: false,
+        });
+    }
+
+    /// Registers a peer and returns its request receiver, which the caller keeps alive.
+    fn insert_peer(
+        node: &mut TestNode,
+        peer_id: u32,
+        address: &str,
+        state: PeerStatus,
+    ) -> UnboundedReceiver<NodeRequest> {
+        let (sender, receiver) = unbounded_channel();
+
+        node.peers.insert(
+            peer_id,
+            LocalPeerView {
+                message_times: Ema::with_half_life_50(),
+                state,
+                channel: sender,
+                services: ServiceFlags::NETWORK,
+                user_agent: "/test:0.0.0/".to_string(),
+                address: address.parse().unwrap(),
+                _last_message: Instant::now(),
+                kind: ConnectionKind::Manual,
+                height: 0,
+                time_offset: 0,
+                protocol_version: 0,
+                banscore: 0,
+                transport_protocol: TransportProtocol::V2,
+            },
+        );
+
+        receiver
+    }
+
+    /// Three added nodes (one `Ready`, one `Awaiting`, one with no peer) and a `Ready`
+    /// peer that was not added.
+    fn node_with_added_peers() -> (TestNode, Vec<UnboundedReceiver<NodeRequest>>) {
+        let mut node = empty_node();
+        add_node(&mut node, READY_ADDED);
+        add_node(&mut node, AWAITING_ADDED);
+        add_node(&mut node, ABSENT_ADDED);
+
+        let receivers = vec![
+            insert_peer(&mut node, 0, READY_ADDED, PeerStatus::Ready),
+            insert_peer(&mut node, 1, AWAITING_ADDED, PeerStatus::Awaiting),
+            insert_peer(&mut node, 2, READY_NOT_ADDED, PeerStatus::Ready),
+        ];
+
+        (node, receivers)
+    }
+
+    fn assert_connected(info: &AddedNodeInfo, expected: &str) {
+        assert_eq!(info.addednode, address(expected));
+        assert!(info.connected);
+        assert_eq!(info.addresses.len(), 1);
+        assert_eq!(info.addresses[0].address, address(expected));
+        assert_eq!(info.addresses[0].connected, "outbound");
+    }
+
+    fn assert_not_connected(info: &AddedNodeInfo, expected: &str) {
+        assert_eq!(info.addednode, address(expected));
+        assert!(!info.connected);
+        assert!(info.addresses.is_empty());
+    }
+
+    #[tokio::test]
+    async fn added_node_info_lists_only_added_nodes_and_connected_only_when_ready() {
+        let (node, _receivers) = node_with_added_peers();
+
+        let info = node.handle_get_added_node_info(None);
+
+        assert_eq!(info.len(), 3);
+        assert_connected(&info[0], READY_ADDED);
+        assert_not_connected(&info[1], AWAITING_ADDED);
+        assert_not_connected(&info[2], ABSENT_ADDED);
+    }
+
+    #[tokio::test]
+    async fn added_node_info_filter_returns_only_the_matching_added_node() {
+        let (node, _receivers) = node_with_added_peers();
+
+        let ready = node.handle_get_added_node_info(Some(address(READY_ADDED)));
+        assert_eq!(ready.len(), 1);
+        assert_connected(&ready[0], READY_ADDED);
+
+        let absent = node.handle_get_added_node_info(Some(address(ABSENT_ADDED)));
+        assert_eq!(absent.len(), 1);
+        assert_not_connected(&absent[0], ABSENT_ADDED);
+    }
+
+    #[tokio::test]
+    async fn added_node_info_filter_on_a_node_not_added_is_empty() {
+        let (node, _receivers) = node_with_added_peers();
+
+        let info = node.handle_get_added_node_info(Some(address(READY_NOT_ADDED)));
+
+        assert!(info.is_empty());
     }
 }

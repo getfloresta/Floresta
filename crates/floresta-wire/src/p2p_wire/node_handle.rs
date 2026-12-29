@@ -69,6 +69,29 @@ pub struct PeerInfo {
     pub transport_protocol: TransportProtocol,
 }
 
+#[derive(Debug, Clone)]
+/// Address information for a connected added node.
+pub struct AddedNodeAddress {
+    /// The peer address.
+    pub address: BitcoinSocketAddr,
+
+    /// The connection direction: "outbound" (Floresta does not accept inbound).
+    pub connected: String,
+}
+
+#[derive(Debug, Clone)]
+/// Information about a manually added node (via `addnode`).
+pub struct AddedNodeInfo {
+    /// The address of the added node.
+    pub addednode: BitcoinSocketAddr,
+
+    /// Whether we are currently connected to this node.
+    pub connected: bool,
+
+    /// Connection details. Only populated when `connected` is true.
+    pub addresses: Vec<AddedNodeAddress>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 /// A request that can be made to the node.
 ///
@@ -138,6 +161,9 @@ pub enum UserRequest {
         /// The remote node will send min(height(stop_hash), 2_000) headers on each request.
         stop_hash: BlockHash,
     },
+
+    /// Request for data regarding added nodes possibly filter by a provided one
+    GetAddedNodeInfo(Option<BitcoinSocketAddr>),
 }
 
 #[derive(Debug)]
@@ -187,6 +213,9 @@ pub enum NodeResponse {
 
     /// Received compact block filter headers.
     CFilterHeaders(CFHeaders),
+
+    /// Request for data regarding added nodes possibly filter by a provided one
+    GetAddedNodeInfo(Vec<AddedNodeInfo>),
 }
 
 #[derive(Debug)]
@@ -280,6 +309,7 @@ impl MempoolMethods for NodeHandle {
 impl NetworkMethods for NodeHandle {
     type Address = BitcoinSocketAddr;
     type PeerInfo = PeerInfo;
+    type AddedNodeInfo = AddedNodeInfo;
     type ConnectionStats = ConnectionStats;
 
     async fn add_peer(
@@ -332,6 +362,17 @@ impl NetworkMethods for NodeHandle {
         let val = self.send_request(UserRequest::Ping).await?;
 
         extract_variant!(Ping, val)
+    }
+
+    async fn get_added_node_info(
+        &self,
+        node: Option<BitcoinSocketAddr>,
+    ) -> Result<Vec<AddedNodeInfo>, NodeError> {
+        let val = self
+            .send_request(UserRequest::GetAddedNodeInfo(node))
+            .await?;
+
+        extract_variant!(GetAddedNodeInfo, val)
     }
 
     async fn get_addrman_info(&self) -> Result<ConnectionStats, NodeError> {

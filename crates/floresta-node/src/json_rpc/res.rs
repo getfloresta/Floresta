@@ -152,6 +152,7 @@ pub mod jsonrpc_interface {
     pub const NO_BLOCK_FILTERS: i16 = SERVER_ERROR_MIN + 7; // -32092
     pub const NODE_ERROR: i16 = SERVER_ERROR_MIN + 8; // -32091
     pub const CHAIN_ERROR: i16 = SERVER_ERROR_MIN + 9; // -32090
+    pub const NODE_NOT_ADDED: i16 = SERVER_ERROR_MIN + 10; // -32089
     pub const FILTERS_ERROR: i16 = SERVER_ERROR_MAX; // -32000
 
     #[derive(Debug)]
@@ -241,6 +242,9 @@ pub mod jsonrpc_interface {
         /// Peer not found in the peer list.
         PeerNotFound,
 
+        /// The node given to `getaddednodeinfo` was never added with `addnode`.
+        NodeNotAdded,
+
         /// Timestamp argument to `rescanblockchain` is before the genesis block
         /// (and not zero, which is the default).
         InvalidTimestamp,
@@ -302,7 +306,8 @@ pub mod jsonrpc_interface {
                 Self::MethodNotFound
                 | Self::BlockNotFound
                 | Self::TxNotFound
-                | Self::PeerNotFound => StatusCode::NOT_FOUND,
+                | Self::PeerNotFound
+                | Self::NodeNotAdded => StatusCode::NOT_FOUND,
 
                 // 500 Internal Server Error - server messed up
                 Self::ChainWorkOverflow | Self::ConversionOverflow(_) | Self::InvalidSystemTime => {
@@ -456,6 +461,11 @@ pub mod jsonrpc_interface {
                 Self::PeerNotFound => RpcError {
                     code: PEER_NOT_FOUND,
                     message: "Peer not found".into(),
+                    data: None,
+                },
+                Self::NodeNotAdded => RpcError {
+                    code: NODE_NOT_ADDED,
+                    message: "Error: Node has not been added.".into(),
                     data: None,
                 },
                 Self::NoAddressesToRescan => RpcError {

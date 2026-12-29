@@ -200,6 +200,20 @@ where
                 return;
             }
 
+            UserRequest::GetAddedNodeInfo(node) => {
+                let info = self.handle_get_added_node_info(node);
+                // TODO(#1449): replace with `try_and_debug!` once floresta-common is bumped
+                if let Err(error) = responder.send(NodeResponse::GetAddedNodeInfo(info)) {
+                    debug!(
+                        "{}: {} - GetAddedNodeInfo responder dropped before reply: {:?}",
+                        line!(),
+                        file!(),
+                        error
+                    );
+                }
+                return;
+            }
+
             UserRequest::SendTransaction(transaction) => {
                 let txid = transaction.compute_txid();
                 let mut mempool = self.mempool.lock().await;
