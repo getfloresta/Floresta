@@ -170,6 +170,17 @@ impl<T: JsonRPCClient> NetworkRpc for T {
         self.call(&RpcMethods::AddNode, &params)
     }
 
+    fn add_peer_address(
+        &self,
+        address: String,
+        port: Option<u16>,
+        tried: Option<bool>,
+    ) -> Result<AddPeerAddress> {
+        let params = rpc_params([address.into(), port.into(), tried.into()]);
+
+        self.call(&RpcMethods::AddPeerAddress, &params)
+    }
+
     fn disconnect_node(&self, node_address: String, node_id: Option<u32>) -> Result<()> {
         let params = rpc_params([node_address.into(), node_id.into()]);
 

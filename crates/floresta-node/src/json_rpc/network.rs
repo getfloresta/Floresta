@@ -3,13 +3,16 @@
 //! This module holds all RPC server side methods for interacting with our node's network stack.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
+use bitcoin::Network;
 use floresta_common::PROTOCOL_VERSION;
 use floresta_common::advertised_services;
 use floresta_common::service_flags_strings;
 use floresta_domain::node_interface::NetworkMethods;
 use floresta_rpc::rpc_interfaces::NetworkRpc;
 use floresta_rpc::rpc_types::AddNodeCommand;
+use floresta_rpc::rpc_types::AddPeerAddress;
 use floresta_rpc::rpc_types::AddrManInfoNetwork;
 use floresta_rpc::rpc_types::GetAddrManInfo;
 use floresta_rpc::rpc_types::GetNetworkInfo;
@@ -19,6 +22,8 @@ use floresta_wire::TransportProtocol;
 use floresta_wire::address_man::NetworkStats;
 use floresta_wire::address_man::ReachableNetworks;
 use floresta_wire::bitcoin_socket_addr::BitcoinSocketAddr;
+use floresta_wire::bitcoin_socket_addr::DnsResolver;
+use floresta_wire::bitcoin_socket_addr::InvalidAddressError;
 use floresta_wire::bitcoin_socket_addr::SystemResolver;
 
 use super::res::jsonrpc_interface::JsonRpcError;
@@ -26,6 +31,46 @@ use super::server::RpcChain;
 use super::server::RpcImpl;
 
 type Result<T> = std::result::Result<T, JsonRpcError>;
+
+/// The `error` of `addpeeraddress` when the address manager refuses the address, as in Bitcoin
+/// Core.
+const FAILED_ADDING_TO_NEW: &str = "failed-adding-to-new";
+
+/// A resolver that resolves nothing: `addpeeraddress` takes no hostnames, like Bitcoin Core's
+/// `LookupHost(address, false)`.
+struct NoLookup;
+
+impl DnsResolver for NoLookup {
+    type Error = InvalidAddressError;
+
+    fn resolve(&self, _name: &str) -> std::result::Result<Vec<IpAddr>, Self::Error> {
+        Err(InvalidAddressError::InvalidDNSName)
+    }
+}
+
+/// Parses the `address` of `addpeeraddress` like Bitcoin Core's `LookupHost(address, false)`:
+/// an IP or onion literal, brackets optional, no port and no DNS lookup. Without a `port`, the
+/// network's default port is used.
+fn parse_peer_address(
+    address: &str,
+    port: Option<u16>,
+    network: Network,
+) -> std::result::Result<BitcoinSocketAddr, InvalidAddressError> {
+    let host = address
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(address);
+
+    // `parse_address_with_port` takes IPv6 only in brackets, and reads a colon as a port.
+    let host = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(_)) => format!("[{host}]"),
+        Ok(IpAddr::V4(_)) => host.to_string(),
+        Err(_) if host.ends_with(".onion") && !host.contains(':') => host.to_string(),
+        Err(_) => return Err(InvalidAddressError::InvalidAddress),
+    };
+
+    BitcoinSocketAddr::parse_address_with_port(&host, port, Some(network), NoLookup)
+}
 
 /// Encode a `CARGO_PKG_VERSION` string (`"<major>.<minor>.<patch>"`) as Bitcoin Core's
 /// numeric `MMmmpp` version. Returns `0` for malformed input.
@@ -210,6 +255,26 @@ impl<Blockchain: RpcChain> NetworkRpc for RpcImpl<Blockchain> {
         Ok(GetAddrManInfo(map))
     }
 
+    async fn add_peer_address(
+        &self,
+        address: String,
+        port: Option<u16>,
+        tried: Option<bool>,
+    ) -> Result<AddPeerAddress> {
+        let addr = parse_peer_address(&address, port, self.network)?;
+
+        let success = self
+            .node
+            .add_peer_address(addr, tried.unwrap_or(false))
+            .await
+            .map_err(|e| JsonRpcError::Node(e.to_string()))?;
+
+        // Floresta adds a tried address in one step, so only Core's first error can happen.
+        let error = (!success).then(|| FAILED_ADDING_TO_NEW.to_string());
+
+        Ok(AddPeerAddress { success, error })
+    }
+
     async fn get_network_info(&self) -> Result<GetNetworkInfo> {
         // Floresta does not listen for inbound connections, so every peer is outbound.
         let connections_in = 0;
@@ -272,7 +337,60 @@ impl<Blockchain: RpcChain> NetworkRpc for RpcImpl<Blockchain> {
 
 #[cfg(test)]
 mod tests {
+    use bitcoin::Network;
+    use bitcoin::p2p::address::AddrV2;
+
     use super::parse_mmmmpp;
+    use super::parse_peer_address;
+
+    const ONION: &str = "ejgeimjypsfuijpxzy5xpwmmjmkr4izwze6od5pw74csjglflib6nsid.onion";
+
+    /// Parses like `addpeeraddress` on regtest, whose default port is 18444.
+    fn parse(address: &str, port: Option<u16>) -> Option<(AddrV2, u16)> {
+        parse_peer_address(address, port, Network::Regtest)
+            .ok()
+            .map(|addr| (addr.clone().into_addrv2(), addr.get_port()))
+    }
+
+    #[test]
+    fn parse_peer_address_takes_literals() {
+        let ipv4 = AddrV2::Ipv4("1.2.3.4".parse().unwrap());
+        let ipv6 = AddrV2::Ipv6("2001:db8::1".parse().unwrap());
+
+        assert_eq!(parse("1.2.3.4", Some(8333)), Some((ipv4.clone(), 8333)));
+        assert_eq!(parse("[1.2.3.4]", Some(8333)), Some((ipv4.clone(), 8333)));
+        assert_eq!(parse("1.2.3.4", None), Some((ipv4, 18444)));
+        assert_eq!(parse("2001:db8::1", Some(8333)), Some((ipv6.clone(), 8333)));
+        assert_eq!(
+            parse("[2001:db8::1]", Some(8333)),
+            Some((ipv6.clone(), 8333))
+        );
+        assert_eq!(parse("2001:db8::1", None), Some((ipv6, 18444)));
+        assert!(matches!(
+            parse(ONION, Some(8333)),
+            Some((AddrV2::TorV3(_), 8333))
+        ));
+    }
+
+    #[test]
+    fn parse_peer_address_rejects_what_core_rejects() {
+        for address in [
+            "",
+            "[]",
+            "1.2.3.4:8333",
+            "[2001:db8::1]:8333",
+            "localhost",
+            "example.com",
+            "not-an-onion.onion",
+        ] {
+            assert_eq!(parse(address, Some(8333)), None, "{address:?}");
+        }
+        // Without a port, an empty host would mean localhost to `parse_address_with_port`.
+        for address in ["", "[]"] {
+            assert_eq!(parse(address, None), None, "{address:?}");
+        }
+        assert_eq!(parse(&format!("{ONION}:8333"), None), None);
+    }
 
     #[test]
     fn parse_mmmmpp_encodes_semver_correctly() {
