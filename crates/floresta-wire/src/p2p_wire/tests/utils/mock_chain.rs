@@ -174,7 +174,11 @@ impl BlockchainInterface for MockChain {
         ChainParams::from(Network::Regtest)
     }
 
-    fn acc(&self) -> Stump {
+    fn get_tip_acc(&self) -> Stump {
+        unimplemented!("not needed by the unit tests")
+    }
+
+    fn get_acc(&self, _block: BlockHash) -> Result<Option<Stump>, Self::Error> {
         unimplemented!("not needed by the unit tests")
     }
 
@@ -243,10 +247,6 @@ impl UpdatableChainstate for MockChain {
     }
 
     fn mark_chain_as_assumed(&self, _acc: Stump, _tip: BlockHash) -> Result<bool, BlockchainError> {
-        unimplemented!("not needed by the unit tests")
-    }
-
-    fn get_acc(&self) -> Stump {
         unimplemented!("not needed by the unit tests")
     }
 }

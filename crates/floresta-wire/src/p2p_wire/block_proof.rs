@@ -29,27 +29,11 @@ use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
 use bitcoin::hashes::sha256;
 use floresta_chain::CompactLeafData;
+use floresta_chain::MAX_INPUTS_PER_BLOCK;
+use floresta_chain::MAX_PROOF_HASHES;
 use floresta_chain::ScriptPubKeyKind;
 use floresta_common::read_bounded_len;
 use rustreexo::node_hash::BitcoinNodeHash;
-
-/// The maximum possible inputs you can have per block.
-///
-/// The smallest block (header + coinbase) you can have is 145B instead of 146B as stated in the
-/// stackexchange answer, but that doesn't change the max possible input value.
-///
-/// <https://bitcoin.stackexchange.com/questions/85752/maximum-number-of-inputs-per-transaction>
-const MAX_INPUTS_PER_BLOCK: usize = 24_386;
-
-/// How high the Utreexo forest can be.
-const MAX_TREE_DEPTH: usize = 64;
-
-/// The maximum number of proof hashes that can be included in a Utreexo proof.
-///
-/// Assuming that each UTXO needs a proof, with no overlaps of any kind, the maximum number of
-/// proof hashes is the number of inputs per block multiplied by the maximum number of
-/// elements that each proof requires, in a tree with `MAX_TREE_DEPTH` depth.
-const MAX_PROOF_HASHES: usize = MAX_INPUTS_PER_BLOCK * MAX_TREE_DEPTH;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 /// A Bitmap used to request proof elements in Utreexo proofs.

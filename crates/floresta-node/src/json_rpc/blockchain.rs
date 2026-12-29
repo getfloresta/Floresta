@@ -38,8 +38,14 @@ use floresta_rpc::rpc_types::GetBlockchainInfo;
 use floresta_rpc::rpc_types::GetDeploymentInfo;
 use floresta_rpc::rpc_types::GetTxOut;
 use floresta_rpc::rpc_types::ScriptPubKey;
+use floresta_rpc::rpc_types::VerifyUtxoChainTipInclusionProofRes;
+use floresta_rpc::rpc_types::VerifyUtxoChainTipInclusionProofVerbose;
 use miniscript::descriptor::checksum;
+use rustreexo::node_hash::BitcoinNodeHash;
+use rustreexo::proof::ProofError;
+use rustreexo::stump::StumpError;
 
+use super::request::TipProof;
 use super::res::jsonrpc_interface::JsonRpcError;
 use super::server::RpcChain;
 use super::server::RpcImpl;
@@ -713,5 +719,82 @@ impl<Blockchain: RpcChain> BlockchainRpc for RpcImpl<Blockchain> {
     async fn get_roots(&self) -> Result<Vec<String>, JsonRpcError> {
         let hashes = self.chain.get_root_hashes();
         Ok(hashes.iter().map(|h| h.to_string()).collect())
+    }
+
+    // verifyutxochaintipinclusionproof
+    async fn verify_utxo_chain_tip_inclusion_proof(
+        &self,
+        proof: String,
+        verbosity: Option<u8>,
+        blockhash: Option<BlockHash>,
+    ) -> Result<VerifyUtxoChainTipInclusionProofRes, JsonRpcError> {
+        let proof: TipProof = proof
+            .parse()
+            .map_err(|e| JsonRpcError::InvalidParameterType(format!("proof: {e}")))?;
+
+        let verbosity = verbosity.unwrap_or(0);
+        let target_hash = match blockhash {
+            Some(hash) if self.chain.get_block_header(&hash).is_err() => {
+                Err(JsonRpcError::BlockNotFound)? // This guards us from the block being unknown or unexistent
+            }
+            Some(hash) => hash,
+            None => self.get_best_block_hash().await?,
+        };
+
+        let stale = proof.proved_at_hash != target_hash;
+        // Like utreexod, refuse a proof not made at the tip. Asking for more
+        // detail or for a given block gets an answer instead.
+        if stale && blockhash.is_none() && verbosity == 0 {
+            return Err(JsonRpcError::StaleProof {
+                tip: target_hash.to_string(),
+                proved_at: proof.proved_at_hash.to_string(),
+            });
+        }
+
+        let stump = self
+            .chain
+            .get_acc(target_hash)
+            .map_err(|_| JsonRpcError::Chain)?
+            .ok_or(JsonRpcError::UnknownUtreexoAcc(target_hash.to_string()))?;
+
+        let valid = match stump.verify(&proof.proof, &proof.hashes_proven) {
+            Ok(valid) => valid,
+            Err(StumpError::InvalidProof(ProofError::MissingSibling(_))) => false,
+            Err(e) => {
+                return Err(JsonRpcError::InvalidProof(format!(
+                    "Proof verification failed: {e:?}"
+                )));
+            }
+        };
+
+        // Display hashes in reversed byte order to match utreexod's
+        // convention (Bitcoin's standard display endianness).
+        let to_reversed_hex = |h: &BitcoinNodeHash| match h {
+            BitcoinNodeHash::Some(bytes) => {
+                let mut rev = *bytes;
+                rev.reverse();
+                rev.iter().fold(String::with_capacity(64), |mut s, b| {
+                    use std::fmt::Write;
+                    write!(s, "{b:02x}").expect("hex write");
+                    s
+                })
+            }
+            _ => "empty".to_string(),
+        };
+
+        match verbosity {
+            0 => Ok(VerifyUtxoChainTipInclusionProofRes::Zero(valid)),
+            1 => Ok(VerifyUtxoChainTipInclusionProofRes::One(
+                VerifyUtxoChainTipInclusionProofVerbose {
+                    valid,
+                    proved_at_hash: proof.proved_at_hash.to_string(),
+                    targets: proof.proof.targets,
+                    proof_hashes: proof.proof.hashes.iter().map(to_reversed_hex).collect(),
+                    hashes_proven: proof.hashes_proven.iter().map(to_reversed_hex).collect(),
+                    stale,
+                },
+            )),
+            _ => Err(JsonRpcError::InvalidVerbosityLevel),
+        }
     }
 }

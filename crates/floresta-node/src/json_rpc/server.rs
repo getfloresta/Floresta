@@ -209,6 +209,16 @@ async fn handle_json_rpc_request(
             .get_roots()
             .await
             .map(|v| serde_json::to_value(v).expect(SERIALIZATION_EXPECT_MSG)),
+        RpcMethods::VerifyUtxoChainTipInclusionProof => {
+            let proof = get_at(&params, 0, "proof")?;
+            let verbosity = get_optional(&params, 1, "verbosity")?;
+            let blockhash = get_optional(&params, 2, "blockhash")?;
+
+            state
+                .verify_utxo_chain_tip_inclusion_proof(proof, verbosity, blockhash)
+                .await
+                .map(|v| serde_json::to_value(v).expect(SERIALIZATION_EXPECT_MSG))
+        }
 
         // Wallet
         RpcMethods::LoadDescriptor => {
@@ -591,5 +601,276 @@ mod tests {
 
             assert_eq!(asm, *expected_asm);
         }
+    }
+}
+
+#[cfg(test)]
+mod verify_utxo_chain_tip_inclusion_proof_tests {
+    use bitcoin::Block;
+    use bitcoin::BlockHash;
+    use bitcoin::WPubkeyHash;
+    use bitcoin::block::Header;
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use bitcoin::hex::DisplayHex;
+    use bitcoin::opcodes::OP_0;
+    use floresta_chain::BlockchainInterface;
+    use floresta_chain::pruned_utreexo::UpdatableChainstate;
+    use floresta_chain::pruned_utreexo::udata::proof_util::get_block_adds;
+    use rustreexo::mem_forest::MemForest;
+    use rustreexo::node_hash::BitcoinNodeHash;
+    use rustreexo::proof::Proof;
+
+    use super::*;
+    use crate::json_rpc::request::TipProof;
+    use crate::json_rpc::res::jsonrpc_interface::INVALID_METHOD_PARAMETERS;
+    use crate::json_rpc::test_harness::FakeNode;
+    use crate::json_rpc::test_harness::RegtestChain;
+    use crate::json_rpc::test_harness::coinbase_only_block;
+    use crate::json_rpc::test_harness::rpc_server;
+    use crate::json_rpc::test_harness::test_datadir;
+
+    /// Blocks mined and connected on top of genesis.
+    const BLOCKS: u32 = 10;
+
+    fn script(byte: u8) -> ScriptBuf {
+        ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([byte; 20]))
+    }
+
+    /// A regtest chain whose blocks are all connected, so every block has its
+    /// accumulator, and a proof of the coinbase of block 1 made at each block.
+    struct ProvingChain {
+        regtest: RegtestChain,
+        /// The coinbase leaf of block 1.
+        leaf: BitcoinNodeHash,
+        /// `proofs[h - 1]` proves `leaf` as of block `h`.
+        proofs: Vec<Proof>,
+        /// The roots of the forest after the last block.
+        tip_roots: Vec<BitcoinNodeHash>,
+    }
+
+    impl ProvingChain {
+        fn new(test_name: &str) -> (PathBuf, Self) {
+            let dir = test_datadir(test_name);
+            let mut regtest = RegtestChain::mine(&dir, 0, &script(7));
+            let mut prev = genesis_block(Network::Regtest).header;
+            for height in 1..=BLOCKS {
+                let block = connectable_block(&prev, height);
+                regtest.chain.accept_header(block.header).unwrap();
+                prev = block.header;
+                regtest.blocks.push(block);
+            }
+
+            let first = &regtest.blocks[0];
+            let leaf = get_block_adds(first, 1, first.block_hash())[0];
+            let mut forest = MemForest::new();
+            let mut proofs = Vec::new();
+            for (height, block) in (1..).zip(&regtest.blocks) {
+                regtest
+                    .chain
+                    .connect_block(block, Proof::default(), HashMap::new(), Vec::new())
+                    .unwrap();
+                let adds = get_block_adds(block, height, block.block_hash());
+                forest.modify(&adds, &[]).unwrap();
+                proofs.push(forest.prove(&[leaf]).unwrap());
+            }
+            let tip_roots = forest.get_roots().iter().map(|r| r.get_data()).collect();
+
+            (
+                dir,
+                Self {
+                    regtest,
+                    leaf,
+                    proofs,
+                    tip_roots,
+                },
+            )
+        }
+
+        /// Proves the coinbase of block 1 as of block `height`, hex encoded.
+        fn proof_at(&self, height: u32) -> String {
+            serialize_hex(&TipProof {
+                proved_at_hash: self.regtest.block_at(height).block_hash(),
+                proof: self.proofs[height as usize - 1].clone(),
+                hashes_proven: vec![self.leaf],
+            })
+        }
+
+        fn hash_at(&self, height: u32) -> BlockHash {
+            self.regtest.block_at(height).block_hash()
+        }
+    }
+
+    /// A coinbase-only block that also passes block validation: consensus wants
+    /// a coinbase scriptSig of 2 to 100 bytes.
+    fn connectable_block(prev: &Header, height: u32) -> Block {
+        let mut block = coinbase_only_block(prev, height, &script(7));
+        block.txdata[0].input[0].script_sig = ScriptBuf::builder()
+            .push_int(i64::from(height))
+            .push_opcode(OP_0)
+            .into_script();
+        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        while block.header.validate_pow(block.header.target()).is_err() {
+            block.header.nonce += 1;
+        }
+        block
+    }
+
+    async fn verify(rpc: &Arc<RpcImpl<impl RpcChain>>, params: Value) -> Result<Value> {
+        let request = RpcRequest {
+            jsonrpc: Some("2.0".into()),
+            method: "verifyutxochaintipinclusionproof".into(),
+            params: Some(params),
+            id: json!(1),
+        };
+        handle_json_rpc_request(request, rpc.clone()).await
+    }
+
+    #[tokio::test]
+    async fn verifies_a_proof_made_at_the_tip() {
+        let (dir, chain) = ProvingChain::new("verifyproof-tip");
+        assert_eq!(
+            chain.regtest.chain.get_tip_acc().roots,
+            chain.tip_roots,
+            "the test's forest must match the chain's accumulator"
+        );
+        let rpc = rpc_server(&dir, &chain.regtest, FakeNode::gone());
+        let proof = chain.proof_at(BLOCKS);
+
+        assert_eq!(verify(&rpc, json!([proof])).await.unwrap(), json!(true));
+        assert_eq!(verify(&rpc, json!([proof, 0])).await.unwrap(), json!(true));
+        assert_eq!(
+            verify(&rpc, json!([proof, null, null])).await.unwrap(),
+            json!(true)
+        );
+
+        let verbose = verify(&rpc, json!([proof, 1])).await.unwrap();
+        assert_eq!(verbose["valid"], json!(true));
+        assert_eq!(verbose["stale"], json!(false));
+        assert_eq!(
+            verbose["provedathash"],
+            json!(chain.hash_at(BLOCKS).to_string())
+        );
+        let proof_hashes: Vec<String> = chain.proofs[BLOCKS as usize - 1]
+            .hashes
+            .iter()
+            .map(reversed_hex)
+            .collect();
+        assert!(!proof_hashes.is_empty());
+        assert_eq!(verbose["proofhashes"], json!(proof_hashes));
+        assert_eq!(verbose["hashesproven"], json!([reversed_hex(&chain.leaf)]));
+    }
+
+    /// A hash in reversed byte order, hex encoded: how utreexod displays hashes.
+    fn reversed_hex(hash: &BitcoinNodeHash) -> String {
+        let mut bytes = **hash;
+        bytes.reverse();
+        bytes.to_lower_hex_string()
+    }
+
+    #[tokio::test]
+    async fn refuses_a_stale_proof_only_at_verbosity_zero_on_the_tip() {
+        let (dir, chain) = ProvingChain::new("verifyproof-stale");
+        let rpc = rpc_server(&dir, &chain.regtest, FakeNode::gone());
+        let proved_at = 4;
+        let proof = chain.proof_at(proved_at);
+
+        let err = verify(&rpc, json!([proof, 0])).await.unwrap_err();
+        let rpc_error = err.rpc_error();
+        assert_eq!(rpc_error.code, -32088);
+        assert_eq!(
+            rpc_error.message,
+            format!(
+                "Possibly stale proof. The current chain tip is at block {} but the given proof was generated at block {}",
+                chain.hash_at(BLOCKS),
+                chain.hash_at(proved_at)
+            )
+        );
+
+        let verbose = verify(&rpc, json!([proof, 1])).await.unwrap();
+        assert_eq!(verbose["stale"], json!(true));
+
+        // At the block it was made at, the proof is checked and valid.
+        let at_block = json!([proof, 1, chain.hash_at(proved_at)]);
+        let verbose = verify(&rpc, at_block).await.unwrap();
+        assert_eq!(verbose["valid"], json!(true));
+        assert_eq!(verbose["stale"], json!(false));
+
+        // A given block is never refused as stale.
+        let at_tip = json!([proof, 0, chain.hash_at(BLOCKS)]);
+        assert!(verify(&rpc, at_tip).await.unwrap().is_boolean());
+    }
+
+    #[tokio::test]
+    async fn answers_false_for_a_leaf_not_in_the_accumulator() {
+        let (dir, chain) = ProvingChain::new("verifyproof-false");
+        let rpc = rpc_server(&dir, &chain.regtest, FakeNode::gone());
+        let forged = serialize_hex(&TipProof {
+            proved_at_hash: chain.hash_at(BLOCKS),
+            proof: chain.proofs[BLOCKS as usize - 1].clone(),
+            hashes_proven: vec![BitcoinNodeHash::from([1; 32])],
+        });
+
+        assert_eq!(verify(&rpc, json!([forged])).await.unwrap(), json!(false));
+    }
+
+    #[tokio::test]
+    async fn refuses_a_fork_block() {
+        let (dir, chain) = ProvingChain::new("verifyproof-fork");
+        let fork = coinbase_only_block(&chain.regtest.block_at(4).header, 5, &script(8));
+        chain.regtest.chain.accept_header(fork.header).unwrap();
+        let rpc = rpc_server(&dir, &chain.regtest, FakeNode::gone());
+        let proof = chain.proof_at(BLOCKS);
+
+        let err = verify(&rpc, json!([proof, 0, fork.block_hash()]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, JsonRpcError::UnknownUtreexoAcc(ref hash) if *hash == fork.block_hash().to_string()),
+            "got {err:?}"
+        );
+        assert_eq!(
+            err.rpc_error().message,
+            format!("Utreexo accumulator for {} is unknown", fork.block_hash())
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_bad_arguments() {
+        let (dir, chain) = ProvingChain::new("verifyproof-args");
+        let rpc = rpc_server(&dir, &chain.regtest, FakeNode::gone());
+        let proof = chain.proof_at(BLOCKS);
+
+        let err = verify(&rpc, json!([proof, 2])).await.unwrap_err();
+        assert!(
+            matches!(err, JsonRpcError::InvalidVerbosityLevel),
+            "got {err:?}"
+        );
+
+        let unknown = BlockHash::from_byte_array([1; 32]);
+        let err = verify(&rpc, json!([proof, 0, unknown])).await.unwrap_err();
+        assert!(matches!(err, JsonRpcError::BlockNotFound), "got {err:?}");
+
+        // Two targets for one proven hash: the proof can't be checked at all.
+        let mismatched = serialize_hex(&TipProof {
+            proved_at_hash: chain.hash_at(BLOCKS),
+            proof: Proof::new(vec![0, 1], Vec::new()),
+            hashes_proven: vec![chain.leaf],
+        });
+        let err = verify(&rpc, json!([mismatched])).await.unwrap_err();
+        assert!(matches!(err, JsonRpcError::InvalidProof(_)), "got {err:?}");
+        let rpc_error = err.rpc_error();
+        assert_eq!(rpc_error.code, INVALID_METHOD_PARAMETERS);
+        assert_eq!(
+            rpc_error.message,
+            "Invalid proof: Proof verification failed: InvalidProof(DelHashesTargetsMismatch { targets: 2, del_hashes: 1 })"
+        );
+
+        let err = verify(&rpc, json!(["not hex"])).await.unwrap_err();
+        assert!(
+            matches!(err, JsonRpcError::InvalidParameterType(_)),
+            "got {err:?}"
+        );
     }
 }

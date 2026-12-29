@@ -19,4 +19,10 @@ mod blockchain;
 mod control;
 mod network;
 mod raw_transaction;
+#[cfg(test)]
+#[allow(
+    unused,
+    reason = "the block-serving FakeNode helpers have no user in this PR"
+)]
+mod test_harness;
 mod wallet;

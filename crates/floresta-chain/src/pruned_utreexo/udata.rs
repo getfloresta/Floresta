@@ -18,6 +18,24 @@ use crate::prelude::Box;
 use crate::prelude::Vec;
 use crate::pruned_utreexo::consensus::UTREEXO_TAG_V1;
 
+/// The maximum possible inputs you can have per block.
+///
+/// The smallest block (header + coinbase) you can have is 145B instead of 146B as stated in the
+/// stackexchange answer, but that doesn't change the max possible input value.
+///
+/// <https://bitcoin.stackexchange.com/questions/85752/maximum-number-of-inputs-per-transaction>
+pub const MAX_INPUTS_PER_BLOCK: usize = 24_386;
+
+/// How high the Utreexo forest can be.
+pub const MAX_TREE_DEPTH: usize = 64;
+
+/// The maximum number of proof hashes that can be included in a Utreexo proof.
+///
+/// Assuming that each UTXO needs a proof, with no overlaps of any kind, the maximum number of
+/// proof hashes is the number of inputs per block multiplied by the maximum number of
+/// elements that each proof requires, in a tree with `MAX_TREE_DEPTH` depth.
+pub const MAX_PROOF_HASHES: usize = MAX_INPUTS_PER_BLOCK * MAX_TREE_DEPTH;
+
 /// Leaf data is the data that is hashed when adding to utreexo state. It contains validation
 /// data and some commitments to make it harder to attack an utreexo-only node.
 #[derive(Debug, PartialEq)]
