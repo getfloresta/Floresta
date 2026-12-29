@@ -9,8 +9,11 @@ This module provides fixtures for creating and managing test nodes
 
 # pylint: disable=redefined-outer-name
 
+import functools
 import logging
 import os
+import re
+import subprocess
 from typing import Callable, List
 
 import pytest
@@ -25,6 +28,81 @@ from test_framework.node import Node, NodeType
 from test_framework.util import Utility
 
 
+@functools.lru_cache(maxsize=None)
+def _florestad_has_cli_option(option: str) -> bool:
+    """
+    Check whether the florestad binary under test exposes the given CLI option.
+
+    Feature-gated options are only compiled into the CLI when their cargo feature
+    is enabled, so checking `--help` output tells us whether this build has the
+    feature. The result is cached for the entire pytest session.
+
+    Args:
+        option: The CLI option to check for (e.g., "--disable-zmq").
+
+    Returns:
+        True if the option is present, False otherwise.
+
+    Raises:
+        pytest.UsageError: If the test directory is not configured, or the binary
+            cannot be executed (missing, not executable).
+        RuntimeError: If the binary exits non-zero or times out.
+    """
+    try:
+        daemon_path = os.path.join(
+            Utility.get_integration_test_dir(), "binaries", "florestad"
+        )
+    except RuntimeError as exc:
+        raise pytest.UsageError(str(exc)) from exc
+
+    try:
+        result = subprocess.run(
+            [daemon_path, "--help"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+    except OSError as exc:
+        raise pytest.UsageError(
+            f"Cannot run {daemon_path} --help to detect florestad features: {exc}. "
+            "Run tests/prepare.sh to build it."
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"florestad --help exited with code {exc.returncode}. "
+            f"stdout: {exc.stdout}, stderr: {exc.stderr}"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"florestad --help timed out after {exc.timeout} seconds"
+        ) from exc
+
+    help_output = result.stdout + result.stderr
+
+    # Match the complete option, requiring it not to be adjacent to a word
+    # character or hyphen, so "--disable-zmq" does not match "--disable-zmq-foo".
+    pattern = r"(?<![\w-])" + re.escape(option) + r"(?![\w-])"
+    return re.search(pattern, help_output) is not None
+
+
+# Registry of markers that require runtime checks to decide whether to skip.
+# Each entry: (marker_name, skip_reason, condition_callback).
+# The condition callback should return True if tests with that marker should run.
+SKIP_MARKS = [
+    (
+        "expensive",
+        "Requires --run-expensive to execute expensive tests",
+        lambda config: config.getoption("--run-expensive"),
+    ),
+    (
+        "zmq",
+        "Requires a florestad binary built with the zmq-server feature",
+        lambda _config: _florestad_has_cli_option("--disable-zmq"),
+    ),
+]
+
+
 def pytest_addoption(parser):
     """Register custom pytest command-line options used by this test suite."""
     parser.addoption(
@@ -36,16 +114,18 @@ def pytest_addoption(parser):
 
 
 def pytest_collection_modifyitems(config, items):
-    """Skip expensive-marked tests unless the dedicated opt-in flag is enabled."""
-    if config.getoption("--run-expensive"):
-        return
+    """
+    Centralized test skipping based on markers and runtime conditions.
 
-    skip_expensive = pytest.mark.skip(
-        reason="need --run-expensive to run expensive tests"
-    )
+    Iterates over all collected test items and applies skip markers according to
+    the SKIP_MARKS registry. This is the single point where project-managed test
+    skipping is decided.
+    """
     for item in items:
-        if "expensive" in item.keywords:
-            item.add_marker(skip_expensive)
+        for marker_name, skip_reason, should_run in SKIP_MARKS:
+            if marker_name in item.keywords:
+                if not should_run(config):
+                    item.add_marker(pytest.mark.skip(reason=skip_reason))
 
 
 @pytest.fixture(scope="session", autouse=True)

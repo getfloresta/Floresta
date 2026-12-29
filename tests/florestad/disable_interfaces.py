@@ -15,7 +15,6 @@ import pytest
 from test_framework.node import NodeType
 from test_framework.util import (
     Utility,
-    florestad_has_feature,
     is_port_open,
     wait_until,
 )
@@ -68,11 +67,7 @@ def test_disable_electrum(node_manager):
 
 
 @pytest.mark.florestad
-@pytest.mark.skipif(
-    not florestad_has_feature("--disable-zmq"),
-    reason="florestad was not built with the 'zmq-server' feature; rebuild with "
-    "`cargo build -p florestad --features zmq-server` to run this test",
-)
+@pytest.mark.zmq
 def test_disable_zmq(node_manager):
     """
     Test starting florestad with --disable-zmq flag.
