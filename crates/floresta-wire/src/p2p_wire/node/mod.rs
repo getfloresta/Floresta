@@ -40,6 +40,7 @@ use floresta_compact_filters::flat_filters_store::FlatFiltersStore;
 use floresta_compact_filters::network_filters::NetworkFilters;
 use floresta_domain::mempool::MempoolBase;
 pub use peer_man::AddedPeerInfo;
+use peer_man::register_added_peer;
 use running_ctx::RunningNode;
 use serde::Deserialize;
 use serde::Serialize;
@@ -49,6 +50,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 use tracing::info;
+use tracing::warn;
 
 use super::UtreexoNodeConfig;
 use super::address_man::AddressMan;
@@ -430,7 +432,7 @@ where
         mempool: Arc<Mutex<dyn MempoolBase>>,
         block_filters: Option<Arc<NetworkFilters<FlatFiltersStore>>>,
         kill_signal: Arc<tokio::sync::RwLock<bool>>,
-        address_man: AddressMan,
+        mut address_man: AddressMan,
     ) -> Result<Self, WireError> {
         let (node_tx, node_rx) = unbounded_channel();
         let socks5 = config.proxy.map(Socks5StreamBuilder::new);
@@ -443,6 +445,24 @@ where
                 BitcoinSocketAddr::parse_address(address, Some(config.network), SystemResolver)?;
             if seen.insert(resolved.clone()) {
                 fixed_peers.push(LocalAddress::from(resolved));
+            }
+        }
+
+        let mut added_peers = Vec::with_capacity(config.add_node.len());
+        for address in &config.add_node {
+            if address.trim().is_empty() {
+                warn!("Ignoring empty --addnode value");
+                continue;
+            }
+
+            let resolved =
+                BitcoinSocketAddr::parse_address(address, Some(config.network), SystemResolver)?;
+
+            // Manual connections always allow V1 fallback, matching `--connect` and Bitcoin Core.
+            if let Err(err) =
+                register_added_peer(&mut address_man, &mut added_peers, resolved, true)
+            {
+                warn!("Ignoring --addnode {address}: {err}");
             }
         }
 
@@ -481,7 +501,7 @@ where
                 fixed_peers,
                 config,
                 kill_signal,
-                added_peers: Vec::new(),
+                added_peers,
                 witness_mode: WitnessMode::Full,
             },
             context: T::default(),
