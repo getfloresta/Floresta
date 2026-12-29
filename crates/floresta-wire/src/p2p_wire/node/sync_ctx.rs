@@ -17,7 +17,6 @@ use tracing::debug;
 use tracing::error;
 use tracing::info;
 
-use crate::node::ConnectionKind;
 use crate::node::NodeNotification;
 use crate::node::UtreexoNode;
 use crate::node::periodic_job;
@@ -241,7 +240,7 @@ where
             > SyncNode::ASSUME_STALE;
 
         if assume_stale {
-            try_and_log!(self.create_connection(ConnectionKind::Extra));
+            try_and_log!(self.open_extra_connection());
             self.last_tip_update = Instant::now();
             return LoopControl::Continue;
         }

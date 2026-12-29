@@ -34,7 +34,6 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
-use crate::node::ConnectionKind;
 use crate::node::InflightBlock;
 use crate::node::InflightRequests;
 use crate::node::NodeNotification;
@@ -457,7 +456,7 @@ where
             > SwiftSync::ASSUME_STALE;
 
         if assume_stale {
-            try_and_log!(self.create_connection(ConnectionKind::Extra));
+            try_and_log!(self.open_extra_connection());
             self.last_tip_update = Instant::now();
             return Ok(LoopControl::Continue);
         }

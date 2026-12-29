@@ -72,6 +72,7 @@ pub struct RunningNode {
 
 impl NodeContext for RunningNode {
     const REQUEST_TIMEOUT: u64 = 2 * 60;
+    const ASSUME_STALE: u64 = 30 * 60; // Three block intervals, like Core
 }
 
 impl Default for RunningNode {
@@ -626,7 +627,7 @@ where
     }
 
     /// This function checks how many time has passed since our last tip update, if it's
-    /// been more than 15 minutes, try to update it.
+    /// been more than `RunningNode::ASSUME_STALE` seconds, try to update it.
     fn check_for_stale_tip(&mut self) -> Result<(), WireError> {
         warn!("Potential stale tip detected, trying extra peers");
 
@@ -634,10 +635,10 @@ where
         // times-out. That yields an error, but doesn't ask the block again. Our last_block_request
         // will be pointing to a block that will never arrive, so we basically deadlock.
         self.last_block_request = self.chain.get_validation_index().unwrap();
-        // update this or we'll get this warning every second after 15 minutes without a block,
+        // update this or we'll get this warning every second after `ASSUME_STALE` without a block,
         // until we get a new block.
         self.last_tip_update = Instant::now();
-        self.create_connection(ConnectionKind::Extra)?;
+        self.open_extra_connection()?;
         self.send_to_random_peer(
             NodeRequest::GetHeaders(self.chain.get_block_locator().unwrap()),
             ServiceFlags::NONE,
@@ -933,6 +934,7 @@ mod tests {
     use crate::address_man::AddressMan;
     use crate::address_man::AddressState;
     use crate::address_man::LocalAddress;
+    use crate::address_man::ReachableNetworks;
     use crate::node::ConnectionKind;
     use crate::node::InflightRequests;
     use crate::node::LocalPeerView;
@@ -942,6 +944,7 @@ mod tests {
     use crate::node::UtreexoNode;
     use crate::node::WitnessMode;
     use crate::node::running_ctx::RunningNode;
+    use crate::p2p_wire::error::WireError;
     use crate::p2p_wire::peer::PeerMessages;
     use crate::p2p_wire::peer::Version;
     use crate::p2p_wire::tests::signet_headers;
@@ -1051,6 +1054,51 @@ mod tests {
             kind,
             transport_protocol: TransportProtocol::V2,
         }
+    }
+
+    #[test]
+    fn stale_tip_check_asks_for_headers_without_extra_peer_address() {
+        let peer = 0;
+        let (mut node, mut receiver) =
+            test_node_with_peer(peer, ConnectionKind::OutboundFullRelay(ServiceFlags::NONE));
+        node.peer_ids.push(peer);
+
+        // The address manager is empty, so no extra peer can be opened.
+        node.check_for_stale_tip()
+            .expect("stale tip check should not fail without an extra peer address");
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(NodeRequest::GetHeaders(_))
+        ));
+    }
+
+    #[test]
+    fn open_extra_connection_returns_errors_other_than_no_addresses() {
+        let peer = 0;
+        let (mut node, _receiver) =
+            test_node_with_peer(peer, ConnectionKind::OutboundFullRelay(ServiceFlags::NONE));
+
+        // The only known address belongs to a peer we're already connected to.
+        node.address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        let address = LocalAddress::new(
+            "1.2.3.4:38333".parse().expect("test address should parse"),
+            0,
+            AddressState::NeverTried,
+            peer_services(),
+            1,
+        );
+        node.address_man
+            .push_addresses(std::slice::from_ref(&address));
+        node.peers
+            .get_mut(&peer)
+            .expect("peer should exist")
+            .address = address;
+
+        assert!(matches!(
+            node.open_extra_connection(),
+            Err(WireError::PeerAlreadyExists(_))
+        ));
     }
 
     #[test]

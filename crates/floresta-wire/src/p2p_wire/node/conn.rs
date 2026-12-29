@@ -143,6 +143,22 @@ where
         Ok(())
     }
 
+    /// Try to open a [`ConnectionKind::Extra`] connection, used when our tip looks stale.
+    ///
+    /// Not finding an address is expected here (e.g. every `--connect` peer is already
+    /// connected, or the [`AddressMan`] has no eligible address), so
+    /// [`WireError::NoAddressesAvailable`] is logged at debug level and not returned.
+    /// Any other error is returned to the caller.
+    pub(crate) fn open_extra_connection(&mut self) -> Result<(), WireError> {
+        match self.create_connection(ConnectionKind::Extra) {
+            Err(WireError::NoAddressesAvailable) => {
+                debug!("No address available to open an extra connection");
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     pub(crate) fn open_feeler_connection(&mut self) -> Result<(), WireError> {
         // No feeler if `--connect` is set
         if self.has_fixed_peers() {
