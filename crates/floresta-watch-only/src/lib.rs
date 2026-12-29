@@ -543,9 +543,12 @@ where
                     txid: transaction.compute_txid(),
                     vout: index as u32,
                 };
-                address.utxos.push(utxo);
-                self.utxo_index.insert(utxo, hash);
-                address.balance += value;
+
+                if !address.utxos.contains(&utxo) {
+                    address.utxos.push(utxo);
+                    self.utxo_index.insert(utxo, hash);
+                    address.balance += value;
+                }
             }
 
             if !address.transactions.contains(&transaction_to_cache.hash) {
@@ -1392,6 +1395,106 @@ mod test {
 
         assert_eq!(address.transactions.len(), 2);
         assert_eq!(address.utxos.len(), 1);
+    }
+
+    #[test]
+    fn test_process_same_block_twice_is_idempotent() {
+        let block = deserialize_from_str(BLOCK_FIRST_UTXO);
+
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        // Process the block for the first time.
+        cache.block_process(&block, 118511).unwrap();
+
+        assert_eq!(
+            cache.get_address_balance(&script_hash).unwrap(),
+            Some(1_000_000)
+        );
+
+        assert_eq!(
+            cache
+                .get_address_utxos(&script_hash)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Process the same block again.
+        cache.block_process(&block, 118511).unwrap();
+
+        // Balance must not be credited twice.
+        assert_eq!(
+            cache.get_address_balance(&script_hash).unwrap(),
+            Some(1_000_000)
+        );
+
+        // The same UTXO must not appear twice.
+        assert_eq!(
+            cache
+                .get_address_utxos(&script_hash)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Transaction history must not contain duplicates.
+        assert_eq!(
+            cache
+                .get_address_history(&script_hash)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_replayed_block_does_not_corrupt_a_later_spend() {
+        let block1 = deserialize_from_str(BLOCK_FIRST_UTXO);
+        let block2 = deserialize_from_str(BLOCK_SPEND);
+
+        let (address, script_hash) = get_test_address();
+        let cache = get_test_cache();
+
+        cache.cache_address(address.script_pubkey()).unwrap();
+
+        // First block creates the original UTXO.
+        cache.block_process(&block1, 118511).unwrap();
+
+        // Replay the first block.
+        cache.block_process(&block1, 118511).unwrap();
+
+        // Second block spends the original UTXO.
+        cache.block_process(&block2, 118509).unwrap();
+
+        // Only the remaining 999,890 sats should be available.
+        assert_eq!(
+            cache.get_address_balance(&script_hash).unwrap(),
+            Some(999_890)
+        );
+
+        let utxos = cache.get_address_utxos(&script_hash).unwrap().unwrap();
+
+        // Only one UTXO should remain.
+        assert_eq!(utxos.len(), 1);
+
+        // Verify the remaining UTXO has the expected value.
+        assert_eq!(utxos[0].0.value.to_sat(), 999_890);
+
+        // Both transactions should appear exactly once in history.
+        assert_eq!(
+            cache
+                .get_address_history(&script_hash)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
