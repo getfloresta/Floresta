@@ -655,6 +655,24 @@ where
     setup_node::<T>(arg)
 }
 
+/// Grinds `header`'s nonce until its PoW is valid for its own bits.
+pub fn mine_header(mut header: Header) -> Header {
+    while header.validate_pow(header.target()).is_err() {
+        header.nonce += 1;
+    }
+    header
+}
+
+/// A regtest header extending `prev_blockhash` with the given time, with valid PoW.
+pub fn regtest_header(prev_blockhash: BlockHash, time: u32) -> Header {
+    mine_header(Header {
+        prev_blockhash,
+        time,
+        nonce: 0,
+        ..bitcoin::constants::genesis_block(Network::Regtest).header
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::File;

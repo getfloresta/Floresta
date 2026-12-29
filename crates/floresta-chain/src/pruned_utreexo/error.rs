@@ -17,6 +17,7 @@ use core::fmt::Debug;
 use core::fmt::Display;
 use core::fmt::Formatter;
 
+use bitcoin::BlockHash;
 use bitcoin::OutPoint;
 use bitcoin::Txid;
 use floresta_common::impl_error_from;
@@ -152,6 +153,8 @@ pub enum BlockValidationErrors {
     BIP94TimeWarp,
     DuplicateInput,
     BadRelativeLockTime,
+    TimeTooNew(BlockHash),
+    TimeTooOld,
 }
 
 // Helpful macro for generating a TransactionError
@@ -260,6 +263,18 @@ impl Display for BlockValidationErrors {
             }
             Self::BadRelativeLockTime => {
                 write!(f, "Input's relative lock-time (BIP68) has not matured yet")
+            }
+            Self::TimeTooNew(hash) => {
+                write!(
+                    f,
+                    "The timestamp of header {hash} is more than two hours in the future"
+                )
+            }
+            Self::TimeTooOld => {
+                write!(
+                    f,
+                    "This header's timestamp is not greater than the median time past of the previous 11 blocks"
+                )
             }
         }
     }

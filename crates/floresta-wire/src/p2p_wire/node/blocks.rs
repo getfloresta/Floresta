@@ -676,7 +676,8 @@ where
             | BlockValidationErrors::NonFinalTransaction
             | BlockValidationErrors::CoinbaseNotMatured
             | BlockValidationErrors::UtxoNotFound(_)
-            | BlockValidationErrors::BadRelativeLockTime => {
+            | BlockValidationErrors::BadRelativeLockTime
+            | BlockValidationErrors::TimeTooOld => {
                 if invalidate_chain {
                     try_and_log!(self.chain.invalidate_block(hash));
                 }
@@ -689,6 +690,13 @@ where
             // mutated block, so we can't invalidate it since the original txdata may be valid.
             BlockValidationErrors::BadMerkleRoot | BlockValidationErrors::BadWitnessCommitment => {
                 Some(block_peer)
+            }
+
+            // A header too far in the future may become valid later, so we neither invalidate
+            // the block nor punish the peer. Our own clock may also be the one at fault.
+            BlockValidationErrors::TimeTooNew(hash) => {
+                warn!("Block {hash} time is too far in the future, please check your system clock");
+                None
             }
 
             // We've tried to connect a block that doesn't extend the tip.
@@ -852,6 +860,7 @@ mod tests {
             BlockValidationErrors::NonFinalTransaction,
             BlockValidationErrors::CoinbaseNotMatured,
             BlockValidationErrors::BadRelativeLockTime,
+            BlockValidationErrors::TimeTooOld,
         ]
     }
 
@@ -894,6 +903,9 @@ mod tests {
 
         /// Block connected in the wrong place: no blame, restart from our validation index.
         RestartsFromValidationIndex,
+
+        /// Header too far in the future: no blame and no invalidation, it may become valid.
+        NoBlame,
     }
 
     /// The expected blame consensus for every `BlockValidationErrors` variant.
@@ -925,7 +937,8 @@ mod tests {
             | NonFinalTransaction
             | CoinbaseNotMatured
             | BadVersion
-            | BadRelativeLockTime => ExpectedBlame::InvalidatesBlock,
+            | BadRelativeLockTime
+            | TimeTooOld => ExpectedBlame::InvalidatesBlock,
 
             // An output spent before being created in the same block is a consensus
             // violation. Any other missing output is the utreexo peer's fault.
@@ -944,6 +957,8 @@ mod tests {
             }
 
             InvalidUtreexoProof => ExpectedBlame::BlamesUtreexoPeer,
+
+            TimeTooNew(_) => ExpectedBlame::NoBlame,
         }
     }
 
@@ -1053,6 +1068,7 @@ mod tests {
         all.extend(mutated_block_errors());
         all.extend(orphan_chain_errors());
         all.extend(utreexo_errors());
+        all.push(BlockValidationErrors::TimeTooNew(block.block_hash()));
 
         // `UtxoNotFound` blames the proof peer, unless the output is from this same block.
         all.push(BlockValidationErrors::UtxoNotFound(OutPoint::null()));
@@ -1086,6 +1102,7 @@ mod tests {
                     ExpectedBlame::BlamesBlockPeer => (Some(BLOCK_PEER), false, false),
                     ExpectedBlame::BlamesUtreexoPeer => (Some(UTREEXO_PEER), false, true),
                     ExpectedBlame::RestartsFromValidationIndex => (None, false, false),
+                    ExpectedBlame::NoBlame => (None, false, false),
                 };
 
             assert_eq!(blamed, expected_blamed, "blame consensus for {error:?}");

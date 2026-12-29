@@ -13,6 +13,8 @@ use bitcoin::BlockHash;
 use bitcoin::bip158::BlockFilter;
 use bitcoin::p2p::ServiceFlags;
 use bitcoin::p2p::address::AddrV2Message;
+use floresta_chain::BlockValidationErrors;
+use floresta_chain::BlockchainError;
 use floresta_chain::ThreadSafeChain;
 use floresta_chain::proof_util;
 use floresta_chain::pruned_utreexo::BlockchainInterface;
@@ -824,7 +826,35 @@ where
                                 return Ok(());
                             }
 
-                            self.chain.accept_header(*header)?;
+                            if let Err(e) = self.chain.accept_header(*header) {
+                                match e {
+                                    // A header too far in the future may become valid later, and
+                                    // our own clock may be the one at fault, so don't punish the
+                                    // peer. Stop processing the batch, as the next headers would
+                                    // fail as orphans and trigger a ban.
+                                    BlockchainError::BlockValidation(
+                                        BlockValidationErrors::TimeTooNew(hash),
+                                    ) => {
+                                        warn!(
+                                            "Header {hash} time is too far in the future, please check your system clock"
+                                        );
+                                        break;
+                                    }
+
+                                    // Any other invalid header is a consensus violation, and Core
+                                    // punishes its peer (`BLOCK_INVALID_HEADER`, misbehaving).
+                                    BlockchainError::BlockValidation(e) => {
+                                        warn!(
+                                            "Invalid header {} from peer {peer}: {e}, banning it",
+                                            header.block_hash()
+                                        );
+                                        self.disconnect_and_ban(peer)?;
+                                        return Ok(());
+                                    }
+
+                                    e => return Err(e.into()),
+                                }
+                            }
 
                             // `accept_header` may change the best chain.
                             let (_, best_hash) = self.chain.get_best_block()?;
@@ -914,12 +944,16 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
+    use bitcoin::CompactTarget;
     use bitcoin::Network;
+    use bitcoin::block::Header;
+    use bitcoin::constants::genesis_block;
     use bitcoin::p2p::ServiceFlags;
     use floresta_chain::AssumeValidArg;
     use floresta_chain::ChainState;
     use floresta_chain::FlatChainStore;
     use floresta_chain::FlatChainStoreConfig;
+    use floresta_chain::pruned_utreexo::BlockchainInterface;
     use floresta_chain::pruned_utreexo::UpdatableChainstate;
     use floresta_common::Ema;
     use floresta_mempool::Mempool;
@@ -945,6 +979,8 @@ mod tests {
     use crate::p2p_wire::peer::PeerMessages;
     use crate::p2p_wire::peer::Version;
     use crate::p2p_wire::tests::signet_headers;
+    use crate::p2p_wire::tests::utils::mine_header;
+    use crate::p2p_wire::tests::utils::regtest_header;
 
     type TestChain = Arc<ChainState<FlatChainStore>>;
     type TestNode = UtreexoNode<TestChain, RunningNode>;
@@ -953,16 +989,39 @@ mod tests {
         ServiceFlags::NETWORK | ServiceFlags::WITNESS | ServiceFlags::NETWORK_LIMITED
     }
 
-    fn test_node() -> TestNode {
+    /// A running node on `network`, with a chain that holds only the genesis block.
+    fn empty_test_node(network: Network) -> (TestNode, TestChain) {
         let datadir = format!("./tmp-db/{}.running_node", rand::random::<u32>());
         fs::create_dir_all(&datadir).expect("test datadir should be created");
 
         let chainstore = FlatChainStore::new(FlatChainStoreConfig::new(&datadir))
             .expect("chain store should be created");
         let chain = Arc::new(
-            ChainState::open(chainstore, Network::Signet, AssumeValidArg::Disabled)
+            ChainState::open(chainstore, network, AssumeValidArg::Disabled)
                 .expect("chain state should open"),
         );
+
+        let config = UtreexoNodeConfig {
+            network,
+            datadir: datadir.into(),
+            ..Default::default()
+        };
+
+        let node = UtreexoNode::<TestChain, RunningNode>::new(
+            config,
+            chain.clone(),
+            Arc::new(Mutex::new(Mempool::new(1000))),
+            None,
+            Arc::new(RwLock::new(false)),
+            AddressMan::new(None, &[]),
+        )
+        .expect("test node should be created");
+
+        (node, chain)
+    }
+
+    fn test_node() -> TestNode {
+        let (node, chain) = empty_test_node(Network::Signet);
 
         let mut headers = signet_headers();
         headers.remove(0);
@@ -970,21 +1029,7 @@ mod tests {
             .accept_header(headers[0])
             .expect("test chain should accept first signet header");
 
-        let config = UtreexoNodeConfig {
-            network: Network::Signet,
-            datadir: datadir.into(),
-            ..Default::default()
-        };
-
-        UtreexoNode::<TestChain, RunningNode>::new(
-            config,
-            chain,
-            Arc::new(Mutex::new(Mempool::new(1000))),
-            None,
-            Arc::new(RwLock::new(false)),
-            AddressMan::new(None, &[]),
-        )
-        .expect("test node should be created")
+        node
     }
 
     fn local_address(peer_id: u32) -> LocalAddress {
@@ -1155,5 +1200,97 @@ mod tests {
                 .expect("block-relay-only peer should be asked for the new block"),
             NodeRequest::GetBlock(vec![useful_header.block_hash()], WitnessMode::Full)
         );
+    }
+
+    #[tokio::test]
+    async fn time_too_new_header_stops_the_batch_without_banning_the_peer() {
+        let (mut node, chain) = empty_test_node(Network::Regtest);
+
+        let peer = 0;
+        let mut receiver = insert_peer(
+            &mut node,
+            peer,
+            ConnectionKind::OutboundFullRelay(ServiceFlags::NONE),
+        );
+
+        // A valid header, one too far in the future (mid 2094, past any realistic clock),
+        // and a valid-looking child of it that would fail as an orphan
+        let genesis = genesis_block(Network::Regtest).header;
+        let valid = regtest_header(genesis.block_hash(), genesis.time + 600);
+        let too_new = regtest_header(valid.block_hash(), 3_930_000_000);
+        let after = regtest_header(too_new.block_hash(), 3_930_000_600);
+
+        node.handle_notification(NodeNotification::FromPeer(
+            peer,
+            PeerMessages::Headers(vec![valid, too_new, after]),
+            Instant::now(),
+        ))
+        .await
+        .expect("a too-new header must not fail the handler");
+
+        // The valid header is accepted and its block requested, then the batch stops
+        assert_eq!(chain.get_best_block().unwrap(), (1, valid.block_hash()));
+        assert_eq!(
+            receiver
+                .try_recv()
+                .expect("the valid header's block should be requested"),
+            NodeRequest::GetBlock(vec![valid.block_hash()], WitnessMode::Full)
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "nothing past the too-new header"
+        );
+
+        // The peer is not punished
+        assert_eq!(node.peers.get(&peer).unwrap().state, PeerStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn invalid_header_bans_the_peer() {
+        let genesis = genesis_block(Network::Regtest).header;
+
+        // A timestamp equal to the previous MTP (the genesis time here) is a permanent
+        // consensus failure, unlike a too-new one
+        let too_old = regtest_header(genesis.block_hash(), genesis.time);
+
+        // Harder bits than regtest requires: an invalid header that isn't about time, which
+        // Core also punishes (`bad-diffbits`, `BLOCK_INVALID_HEADER`)
+        let bad_bits = mine_header(Header {
+            prev_blockhash: genesis.block_hash(),
+            time: genesis.time + 600,
+            bits: CompactTarget::from_consensus(0x2000_ffff),
+            nonce: 0,
+            ..genesis
+        });
+
+        for invalid in [too_old, bad_bits] {
+            let (mut node, chain) = empty_test_node(Network::Regtest);
+
+            let peer = 0;
+            let mut receiver = insert_peer(
+                &mut node,
+                peer,
+                ConnectionKind::OutboundFullRelay(ServiceFlags::NONE),
+            );
+
+            node.handle_notification(NodeNotification::FromPeer(
+                peer,
+                PeerMessages::Headers(vec![invalid]),
+                Instant::now(),
+            ))
+            .await
+            .expect("banning the peer is the handled outcome");
+
+            assert_eq!(chain.get_best_block().unwrap().0, 0, "tip must not move");
+            assert_eq!(node.peers.get(&peer).unwrap().state, PeerStatus::Banned);
+            assert_eq!(
+                receiver.try_recv().expect("the peer should be shut down"),
+                NodeRequest::Shutdown
+            );
+            assert!(
+                receiver.try_recv().is_err(),
+                "no block is requested for an invalid header"
+            );
+        }
     }
 }

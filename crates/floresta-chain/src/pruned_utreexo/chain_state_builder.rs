@@ -21,6 +21,8 @@ use bitcoin::block::Header as BlockHeader;
 use rustreexo::stump::Stump;
 
 use super::chain_state::ChainState;
+#[cfg(feature = "std")]
+use super::chain_state::system_clock;
 use super::chainparams::ChainParams;
 use crate::AssumeValidArg;
 use crate::BestChain;
@@ -40,6 +42,9 @@ pub enum BlockchainBuilderError {
     /// Indicates that the chain parameters are missing.
     MissingChainParams,
 
+    /// Indicates that the clock is missing, required without the `std` feature.
+    MissingClock,
+
     /// Indicates that the `tip` and `tip_header` parameters were not provided together.
     IncompleteTip,
 
@@ -52,6 +57,7 @@ impl Display for BlockchainBuilderError {
         match self {
             Self::MissingChainstore => write!(f, "Missing chainstore"),
             Self::MissingChainParams => write!(f, "Missing chain parameters"),
+            Self::MissingClock => write!(f, "Missing clock"),
             Self::IncompleteTip => write!(f, "Incomplete tip"),
             Self::Database(e) => write!(f, "Database error: {e}"),
         }
@@ -84,6 +90,9 @@ pub struct ChainStateBuilder<PersistedState: ChainStore> {
 
     /// The first block header.
     tip_header: Option<BlockHeader>,
+
+    /// Returns the current UNIX time in seconds.
+    clock: Option<fn() -> u32>,
 }
 
 impl<T: ChainStore> ChainStateBuilder<T> {
@@ -97,6 +106,7 @@ impl<T: ChainStore> ChainStateBuilder<T> {
             assume_valid: None,
             tip: None,
             tip_header: None,
+            clock: None,
         }
     }
 
@@ -163,6 +173,14 @@ impl<T: ChainStore> ChainStateBuilder<T> {
         self
     }
 
+    /// Sets the clock that returns the current UNIX time in seconds, used to reject headers
+    /// more than two hours in the future. Defaults to the system clock with the `std` feature,
+    /// **required** without it.
+    pub fn with_clock(mut self, clock: fn() -> u32) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
     /// Returns the utreexo accumulator that was set or None if empty.
     pub(super) fn acc(&self) -> Option<Stump> {
         self.acc.clone()
@@ -201,6 +219,16 @@ impl<T: ChainStore> ChainStateBuilder<T> {
             validation_index: genesis_hash,
             alternative_tips: Vec::new(),
         })
+    }
+
+    /// Get the clock, falling back to the system clock with the `std` feature, or returning an
+    /// error if it hasn't been set without it.
+    pub(super) fn clock(&self) -> Result<fn() -> u32, BlockchainBuilderError> {
+        #[cfg(feature = "std")]
+        return Ok(self.clock.unwrap_or(system_clock));
+
+        #[cfg(not(feature = "std"))]
+        self.clock.ok_or(BlockchainBuilderError::MissingClock)
     }
 
     /// Returns the block hash of the assume-valid option, if enabled.
