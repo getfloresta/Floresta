@@ -593,11 +593,8 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
                     self.write(NetworkMessage::Inv(Vec::new())).await?;
                 }
                 NetworkMessage::GetAddr => {
-                    if self.wants_addrv2 {
-                        self.write(NetworkMessage::AddrV2(Vec::new())).await?;
-                        return Ok(());
-                    }
-                    self.write(NetworkMessage::Addr(Vec::new())).await?;
+                    // Like Bitcoin Core, only answer getaddr from inbound peers. We have none.
+                    debug!("Ignoring getaddr from outbound peer {}", self.id);
                 }
                 NetworkMessage::GetData(inv) => {
                     for inv_el in inv {
