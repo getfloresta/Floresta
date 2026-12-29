@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::time::SystemTime;
@@ -28,6 +29,8 @@ use floresta_chain::extensions::WorkExt;
 use floresta_domain::node_interface::ChainMethods;
 use floresta_domain::node_interface::NodeError;
 use floresta_rpc::rpc_interfaces::BlockchainRpc;
+use floresta_rpc::rpc_types::ChainTips;
+use floresta_rpc::rpc_types::ChainTipsStatus;
 use floresta_rpc::rpc_types::CoinbaseTransaction;
 use floresta_rpc::rpc_types::DeploymentInfo;
 use floresta_rpc::rpc_types::GetBlockHeaderRes;
@@ -35,6 +38,7 @@ use floresta_rpc::rpc_types::GetBlockHeaderVerbose;
 use floresta_rpc::rpc_types::GetBlockRes;
 use floresta_rpc::rpc_types::GetBlockVerboseOne;
 use floresta_rpc::rpc_types::GetBlockchainInfo;
+use floresta_rpc::rpc_types::GetChainTips;
 use floresta_rpc::rpc_types::GetDeploymentInfo;
 use floresta_rpc::rpc_types::GetTxOut;
 use floresta_rpc::rpc_types::ScriptPubKey;
@@ -510,6 +514,53 @@ impl<Blockchain: RpcChain> BlockchainRpc for RpcImpl<Blockchain> {
     // getblockstats
     // getchainstates
     // getchaintips
+    async fn get_chain_tips(&self) -> Result<GetChainTips, JsonRpcError> {
+        let tips = self
+            .chain
+            .get_chain_tips()
+            .map_err(|_| JsonRpcError::Chain)?;
+        let validated_height = self
+            .chain
+            .get_validation_index()
+            .map_err(|_| JsonRpcError::Chain)?;
+        let validated_hash = self
+            .chain
+            .get_block_hash(validated_height)
+            .map_err(|_| JsonRpcError::Chain)?;
+
+        // Like Bitcoin Core, the active tip is the last validated block. The best header tip
+        // ahead of it, and every fork tip, are listed by where they branch off the validated
+        // chain.
+        let mut result = vec![ChainTips {
+            height: validated_height.into(),
+            hash: validated_hash.to_string(),
+            branch_length: 0,
+            status: ChainTipsStatus::Active,
+        }];
+
+        for tip in tips {
+            if tip.hash == validated_hash {
+                continue;
+            }
+
+            // A branch leaving the header chain above the validated tip leaves the validated
+            // chain at the validated tip. That includes the best header tip itself, whose
+            // branch_length is 0.
+            let fork_height = tip.height - tip.branch_length;
+            result.push(ChainTips {
+                height: tip.height.into(),
+                hash: tip.hash.to_string(),
+                branch_length: (tip.height - fork_height.min(validated_height)).into(),
+                status: ChainTipsStatus::HeadersOnly,
+            });
+        }
+
+        // Bitcoin Core lists every tip by height, from the highest, the active one included.
+        result.sort_by_key(|tip| Reverse(tip.height));
+
+        Ok(GetChainTips(result))
+    }
+
     // getchaintxstats
     // getdeploymentinfo
     async fn get_deployment_info(
