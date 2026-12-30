@@ -171,4 +171,24 @@ mod tests {
     async fn test_backfill_unsolicited_unconnected_block() {
         check_unsolicited_block(BlockDefect::None, None, 1).await;
     }
+
+    #[tokio::test]
+    /// Header announcements must be ignored during backfill: `PartialChainState` only covers a
+    /// fixed range of headers and panics in `get_block_header` and `accept_header`.
+    async fn test_backfill_ignores_announced_headers() {
+        let headers = signet_headers();
+        let datadir = format!("./tmp-db/{}.backfill", rand::random::<u32>());
+        let peers = vec![PeerData::new(Vec::new(), signet_blocks(), HashMap::new())];
+        let args = SetupNodeArgs::new(peers, false, Network::Signet, datadir, NUM_BLOCKS);
+        let node = setup_backfill_node(args);
+
+        let message = NodeNotification::FromPeer(
+            OFFENDER,
+            PeerMessages::Headers(vec![headers[NUM_BLOCKS + 1]]),
+            Instant::now(),
+        );
+        node.node_tx.send(message).unwrap();
+
+        assert_honest_outcome(run_backfill_node(node).await);
+    }
 }

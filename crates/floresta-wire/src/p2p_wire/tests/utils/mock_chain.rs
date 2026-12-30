@@ -210,6 +210,10 @@ impl UpdatableChainstate for MockChain {
         unimplemented!("not needed by the unit tests")
     }
 
+    fn accepts_headers(&self) -> bool {
+        false
+    }
+
     fn handle_transaction(&self) -> Result<(), BlockchainError> {
         unimplemented!("not needed by the unit tests")
     }

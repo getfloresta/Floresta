@@ -345,6 +345,10 @@ impl UpdatableChainstate for PartialChainState {
         // anything
     }
 
+    fn accepts_headers(&self) -> bool {
+        false
+    }
+
     // these are unimplemented, and will panic if called
 
     fn accept_header(&self, _header: BlockHeader) -> Result<(), BlockchainError> {

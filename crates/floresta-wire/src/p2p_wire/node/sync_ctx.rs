@@ -309,6 +309,28 @@ where
                         self.get_blocks_to_download();
                     }
 
+                    PeerMessages::Headers(headers) => {
+                        if !self.chain.accepts_headers() {
+                            return Ok(());
+                        }
+
+                        // We echo `sendheaders`, so peers announce new blocks with a `headers`
+                        // message. Without these, we miss every block mined while we sync, and
+                        // only a later announcement or the stale tip check finds them.
+                        let mut accepted = false;
+                        for header in headers {
+                            if self.chain.get_block_header(&header.prev_blockhash).is_err() {
+                                break;
+                            }
+                            self.chain.accept_header(header)?;
+                            accepted = true;
+                        }
+
+                        if accepted {
+                            self.get_blocks_to_download();
+                        }
+                    }
+
                     _ => {}
                 }
             }
@@ -319,5 +341,100 @@ where
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    use bitcoin::Network;
+    use floresta_chain::pruned_utreexo::BlockchainInterface;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+    use crate::node::NodeRequest;
+    use crate::p2p_wire::tests::utils::PeerData;
+    use crate::p2p_wire::tests::utils::SetupNodeArgs;
+    use crate::p2p_wire::tests::utils::setup_node;
+    use crate::p2p_wire::tests::utils::signet_blocks;
+    use crate::p2p_wire::tests::utils::signet_headers;
+
+    #[tokio::test]
+    // A peer that keeps mining announces its blocks while we download the ones before them.
+    async fn test_announced_headers_extend_the_sync() {
+        let headers = signet_headers();
+        let peer = PeerData::new(Vec::new(), signet_blocks(), HashMap::new());
+        let datadir = tempfile::tempdir().unwrap();
+        let args = SetupNodeArgs::new(
+            vec![peer],
+            false,
+            Network::Signet,
+            datadir.path().to_string_lossy().into_owned(),
+            9,
+        );
+        let mut node = setup_node::<SyncNode>(args);
+
+        let ready = node.node_rx.recv().await.unwrap();
+        node.handle_message(ready).await.unwrap();
+
+        let (sender, mut requests) = unbounded_channel();
+        node.peers.get_mut(&0).unwrap().channel = sender;
+        node.last_block_request = 9;
+
+        let announce = |batch| {
+            let msg = PeerMessages::Headers(batch);
+            NodeNotification::FromPeer(0, msg, Instant::now())
+        };
+
+        node.handle_message(announce(vec![headers[10]]))
+            .await
+            .unwrap();
+        assert_eq!(
+            node.chain.get_best_block().unwrap(),
+            (10, headers[10].block_hash())
+        );
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(NodeRequest::GetBlock(ref hashes, _)) if hashes == &[headers[10].block_hash()]
+        ));
+
+        // Multi-header announcements extend the chain in order
+        node.handle_message(announce(vec![headers[11], headers[12]]))
+            .await
+            .unwrap();
+        assert_eq!(
+            node.chain.get_best_block().unwrap(),
+            (12, headers[12].block_hash())
+        );
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(NodeRequest::GetBlock(ref hashes, _))
+                if hashes == &[headers[11].block_hash(), headers[12].block_hash()]
+        ));
+
+        // We can't connect this one, so we leave it for later without requesting blocks
+        node.handle_message(announce(vec![headers[14]]))
+            .await
+            .unwrap();
+        assert_eq!(
+            node.chain.get_best_block().unwrap(),
+            (12, headers[12].block_hash())
+        );
+        assert!(requests.try_recv().is_err());
+
+        // A partially connecting batch stops at the first gap
+        node.handle_message(announce(vec![headers[13], headers[15]]))
+            .await
+            .unwrap();
+        assert_eq!(
+            node.chain.get_best_block().unwrap(),
+            (13, headers[13].block_hash())
+        );
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(NodeRequest::GetBlock(ref hashes, _)) if hashes == &[headers[13].block_hash()]
+        ));
     }
 }

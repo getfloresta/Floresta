@@ -226,6 +226,14 @@ pub trait UpdatableChainstate {
     ///
     /// This function returns whether this block is on our best-known chain, or in a fork
     fn accept_header(&self, header: BlockHeader) -> Result<(), BlockchainError>;
+
+    /// Whether this chainstate accepts new headers via [`Self::accept_header`].
+    ///
+    /// Defaults to `true`. Fixed-range chainstates such as [`PartialChainState`]
+    /// override this to `false`.
+    fn accepts_headers(&self) -> bool {
+        true
+    }
     /// Not used for now, but in a future blockchain with mempool, we can process transactions
     /// that are not in a block yet.
     fn handle_transaction(&self) -> Result<(), BlockchainError>;
@@ -300,6 +308,10 @@ impl<T: UpdatableChainstate> UpdatableChainstate for Arc<T> {
 
     fn accept_header(&self, header: BlockHeader) -> Result<(), BlockchainError> {
         T::accept_header(self, header)
+    }
+
+    fn accepts_headers(&self) -> bool {
+        T::accepts_headers(self)
     }
 
     fn get_root_hashes(&self) -> Vec<BitcoinNodeHash> {
