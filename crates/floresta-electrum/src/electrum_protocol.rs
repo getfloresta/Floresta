@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -66,6 +68,12 @@ const PROTOCOL_VERSION: &str = "1.4";
 
 /// Type alias for u32 representing a ClientId
 type ClientId = u32;
+
+static NEXT_CLIENT_ID: AtomicU32 = AtomicU32::new(0);
+
+fn next_client_id() -> ClientId {
+    NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub enum SenderMessage {
     Write(Vec<u8>),
@@ -894,7 +902,6 @@ pub async fn client_accept_loop(
     message_transmitter: UnboundedSender<Message>,
     tls_acceptor: Option<TlsAcceptor>,
 ) {
-    let mut id_count = 0;
     loop {
         if let Ok((stream, _addr)) = listener.accept().await {
             info!("New client connection");
@@ -903,25 +910,27 @@ pub async fn client_accept_loop(
                 match acceptor.accept(stream).await {
                     Ok(tls_stream) => {
                         let client = Arc::new(Client::new(
-                            id_count,
+                            next_client_id(),
                             tls_stream,
                             message_transmitter.clone(),
                         ));
                         message_transmitter
                             .send(Message::NewClient((client.client_id, client)))
                             .expect("Main loop is broken");
-                        id_count += 1;
                     }
                     Err(e) => {
                         error!("TLS accept error: {e:?}");
                     }
                 }
             } else {
-                let client = Arc::new(Client::new(id_count, stream, message_transmitter.clone()));
+                let client = Arc::new(Client::new(
+                    next_client_id(),
+                    stream,
+                    message_transmitter.clone(),
+                ));
                 message_transmitter
                     .send(Message::NewClient((client.client_id, client)))
                     .expect("Main loop is broken");
-                id_count += 1;
             }
         }
     }
@@ -1046,10 +1055,16 @@ mod test {
     use tokio::task;
     use tokio::time::timeout;
     use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::TlsConnector;
+    use tokio_rustls::rustls::ClientConfig;
+    use tokio_rustls::rustls::RootCertStore;
     use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::CertificateDer;
     use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+    use tokio_rustls::rustls::pki_types::ServerName;
     use tokio_rustls::rustls::pki_types::pem::PemObject;
 
+    use super::AsyncStream;
     use super::ElectrumServer;
     use super::client_accept_loop;
 
@@ -1192,7 +1207,7 @@ mod test {
         let node_interface = chain_provider.get_handle();
 
         let tls_config = Some(create_tls_config().expect("Failed to create TLS config"));
-        let tls_acceptor = tls_config.map(TlsAcceptor::from);
+        let tls_acceptor = tls_config.map(|(config, _cert)| TlsAcceptor::from(config));
 
         let electrum_server: ElectrumServer<ChainState<FlatChainStore>, NodeHandle> =
             ElectrumServer::new(wallet, chain, None, node_interface).unwrap();
@@ -1222,21 +1237,23 @@ mod test {
 
     /// Create a tls config thats valid for localhost with a random
     /// created key
-    fn create_tls_config() -> Result<Arc<ServerConfig>, crate::error::Error> {
+    fn create_tls_config()
+    -> Result<(Arc<ServerConfig>, CertificateDer<'static>), crate::error::Error> {
         let CertifiedKey { cert, signing_key } =
             generate_simple_self_signed(vec!["localhost".into()]).expect("Failed to generate cert");
 
         let private_key = signing_key.serialize_pem();
+        let cert: CertificateDer<'static> = cert.into();
 
         let config = ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
-                vec![cert.into()],
+                vec![cert.clone()],
                 PrivateKeyDer::from_pem_slice(private_key.as_ref()).expect("Failed to parse private key, this should never happen since we generated it an serialized as pem above"),
             )
             .expect("Failed to create server config. This should never happen since all values are hardcoded");
 
-        Ok(Arc::new(config))
+        Ok((Arc::new(config), cert))
     }
 
     /// server.banner                           *
@@ -1340,6 +1357,64 @@ mod test {
         let re = send_request(batch_req, port).await.unwrap();
         let answers = re.as_array().unwrap();
         assert_eq!(answers.len(), 3);
+    }
+
+    async fn assert_ping_answered<S: AsyncStream>(stream: &mut BufReader<S>, who: &str) {
+        let method = Value::String("server.ping".to_string());
+        let request = generate_request(&mut vec![method]);
+        let mut line = request.to_string();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut answer = String::new();
+        timeout(Duration::from_secs(5), stream.read_line(&mut answer))
+            .await
+            .unwrap_or_else(|_| panic!("the {who} client got no answer"))
+            .unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["id"], request["id"], "wrong answer for {who} client");
+    }
+
+    #[tokio::test]
+    async fn test_plain_and_tls_clients_do_not_collide() {
+        let (electrum_server, port) = setup_electrum().await;
+
+        let (tls_config, cert) = create_tls_config().unwrap();
+        let tls_listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let tls_port = tls_listener.local_addr().unwrap().port();
+        task::spawn(client_accept_loop(
+            tls_listener,
+            electrum_server.get_notifier(),
+            Some(TlsAcceptor::from(tls_config)),
+        ));
+        task::spawn(electrum_server.main_loop());
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let client_config = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_config));
+
+        let plain = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut plain = BufReader::new(plain);
+        assert_ping_answered(&mut plain, "plain").await;
+
+        let tls = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(server_name, tls).await.unwrap();
+        let mut tls = BufReader::new(tls);
+        assert_ping_answered(&mut tls, "TLS").await;
+
+        assert_ping_answered(&mut plain, "plain").await;
+        assert_ping_answered(&mut tls, "TLS").await;
+
+        tls.shutdown().await.unwrap();
+        let mut rest = String::new();
+        let _ = timeout(Duration::from_secs(1), tls.read_line(&mut rest)).await;
+        drop(tls);
+        assert_ping_answered(&mut plain, "plain").await;
     }
 
     /// A new block must be taken in while a client sends requests faster than
